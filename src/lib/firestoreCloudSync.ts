@@ -1,4 +1,4 @@
-import { Client, Company, LeadDeal, Meeting, LeadActivity } from '@/types/revrecovery';
+import { Client, Company, LeadDeal, Meeting, LeadActivity, EmailOutreachStatsRecord } from '@/types/revrecovery';
 
 const FIREBASE_API_KEY =
   process.env.NEXT_PUBLIC_FIREBASE_API_KEY || 'AIzaSyBUd4q19huYhVmL0lKXWIJuLmB0j1TzEGM';
@@ -184,6 +184,122 @@ export async function getDocFromFirestore(
     console.error(`Network error reading from ${collectionName}/${docId}:`, err);
     return null;
   }
+}
+
+/**
+ * Deletes a document from Cloud Firestore
+ */
+export async function deleteDocFromFirestore(
+  collectionName: string,
+  docId: string,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  const idToken = await getCloudAuthToken();
+  if (!idToken) return false;
+
+  const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/workspaces/${workspaceId}/${collectionName}/${docId}?key=${FIREBASE_API_KEY}`;
+
+  try {
+    const res = await fetch(url, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+
+    return res.ok || res.status === 404;
+  } catch (err) {
+    console.error(`Network error deleting from ${collectionName}/${docId}:`, err);
+    return false;
+  }
+}
+
+/**
+ * Saves a meeting to Cloud Firestore
+ */
+export async function saveMeetingToCloud(
+  meeting: Meeting,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!meeting || !meeting.id) return false;
+  return saveDocToFirestore('meetings', meeting.id, meeting, workspaceId);
+}
+
+/**
+ * Deletes a meeting from Cloud Firestore
+ */
+export async function deleteMeetingFromCloud(
+  meetingId: string,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!meetingId) return false;
+  return deleteDocFromFirestore('meetings', meetingId, workspaceId);
+}
+
+/**
+ * Saves a lead/deal to Cloud Firestore
+ */
+export async function saveLeadToCloud(
+  lead: LeadDeal,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!lead || !lead.id) return false;
+  return saveDocToFirestore('leads', lead.id, lead, workspaceId);
+}
+
+/**
+ * Deletes a lead/deal from Cloud Firestore
+ */
+export async function deleteLeadFromCloud(
+  leadId: string,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!leadId) return false;
+  return deleteDocFromFirestore('leads', leadId, workspaceId);
+}
+
+/**
+ * Saves an activity to Cloud Firestore
+ */
+export async function saveActivityToCloud(
+  activity: LeadActivity,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!activity || !activity.id) return false;
+  return saveDocToFirestore('activities', activity.id, activity, workspaceId);
+}
+
+/**
+ * Deletes an activity from Cloud Firestore
+ */
+export async function deleteActivityFromCloud(
+  activityId: string,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!activityId) return false;
+  return deleteDocFromFirestore('activities', activityId, workspaceId);
+}
+
+/**
+ * Saves an email outreach statistics record to Cloud Firestore
+ */
+export async function saveEmailRecordToCloud(
+  record: EmailOutreachStatsRecord,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!record || !record.id) return false;
+  return saveDocToFirestore('emailOutreachRecords', record.id, record, workspaceId);
+}
+
+/**
+ * Deletes an email outreach statistics record from Cloud Firestore
+ */
+export async function deleteEmailRecordFromCloud(
+  recordId: string,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!recordId) return false;
+  return deleteDocFromFirestore('emailOutreachRecords', recordId, workspaceId);
 }
 
 /**

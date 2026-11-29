@@ -1,14 +1,34 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Client, Company, ClientOperationalMetrics } from '@/types/revrecovery';
+import { Client, Company, ClientOperationalMetrics, Meeting, LeadDeal, LeadActivity, EmailOutreachStatsRecord } from '@/types/revrecovery';
 import {
   saveClientToCloud,
   getClientFromCloud,
+  saveMeetingToCloud,
+  deleteMeetingFromCloud,
+  saveLeadToCloud,
+  deleteLeadFromCloud,
+  saveActivityToCloud,
+  deleteActivityFromCloud,
+  saveEmailRecordToCloud,
+  deleteEmailRecordFromCloud,
 } from '@/lib/firestoreCloudSync';
 import {
   checkClientOrganizationAuthorization,
   ensureRegistryInitialized,
   registerClient,
   registerCompany,
+  getClientMeetings,
+  getClientLeads,
+  getClientActivities,
+  getClientEmailRecords,
+  registerMeeting,
+  deleteMeetingFromRegistry,
+  registerLead,
+  deleteLeadFromRegistry,
+  registerActivity,
+  deleteActivityFromRegistry,
+  registerEmailRecord,
+  deleteEmailRecordFromRegistry,
 } from '@/lib/invitationRegistry';
 
 /**
@@ -87,6 +107,33 @@ export async function GET(req: NextRequest) {
       };
     }
 
+    // 4. Retrieve client-isolated meetings, leads/deals, and outreach activities
+    const rawMeetings = getClientMeetings(client.id);
+    const sanitizedMeetings = rawMeetings.map((m) => ({
+      ...m,
+      notes: '', // Sanitize internal notes for client
+      decisions: '',
+    }));
+
+    const rawLeads = getClientLeads(client.id);
+    const sanitizedLeads = rawLeads.map((l) => ({
+      ...l,
+      notes: '', // Sanitize internal notes for client
+      customFields: {},
+    }));
+
+    const rawActivities = getClientActivities(client.id);
+    const sanitizedActivities = rawActivities.map((a) => ({
+      ...a,
+      notes: undefined,
+      metadata: undefined,
+    }));
+
+    const rawEmailRecords = getClientEmailRecords(client.id);
+    const sanitizedEmailRecords = rawEmailRecords.map((r) => ({
+      ...r,
+    }));
+
     return NextResponse.json({
       success: true,
       client: {
@@ -107,6 +154,10 @@ export async function GET(req: NextRequest) {
             industry: company.industry,
           }
         : null,
+      meetings: sanitizedMeetings,
+      leads: sanitizedLeads,
+      activities: sanitizedActivities,
+      emailRecords: sanitizedEmailRecords,
       syncedAt: Date.now(),
     });
   } catch (err: unknown) {
@@ -122,9 +173,38 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { action, clientId, client: clientPayload, company: companyPayload, metrics } = body;
+    const {
+      action,
+      clientId,
+      client: clientPayload,
+      company: companyPayload,
+      metrics,
+      meeting,
+      lead,
+      deal,
+      activity,
+      emailRecord,
+      id,
+      meetingId,
+      leadId,
+      dealId,
+      activityId,
+      emailRecordId,
+      recordId,
+      meetings: batchMeetings,
+      leads: batchLeads,
+      activities: batchActivities,
+      emailRecords: batchEmailRecords,
+    } = body;
 
-    const targetClientId = clientId || clientPayload?.id;
+    const targetClientId =
+      clientId ||
+      clientPayload?.id ||
+      meeting?.relatedClientId ||
+      meeting?.clientId ||
+      lead?.clientId ||
+      activity?.clientId ||
+      emailRecord?.clientId;
     if (!targetClientId) {
       return NextResponse.json(
         { success: false, error: 'Target clientId is required for cloud synchronization.' },
@@ -133,6 +213,123 @@ export async function POST(req: NextRequest) {
     }
 
     const reg = ensureRegistryInitialized();
+    if (clientPayload) {
+      registerClient(clientPayload, companyPayload || undefined);
+    }
+
+    // Specific record handling:
+    if (action === 'saveMeeting' && meeting) {
+      registerMeeting(meeting);
+      const saved = await saveMeetingToCloud(meeting).catch(() => false);
+      return NextResponse.json({
+        success: true,
+        message: 'Meeting persisted to cloud and registry.',
+        meeting,
+        cloudPersisted: saved,
+        syncedAt: Date.now(),
+      });
+    }
+
+    if (action === 'deleteMeeting' && (id || meetingId || meeting?.id)) {
+      const targetMeetingId = id || meetingId || meeting?.id;
+      deleteMeetingFromRegistry(targetMeetingId);
+      const deleted = await deleteMeetingFromCloud(targetMeetingId).catch(() => false);
+      return NextResponse.json({
+        success: true,
+        message: 'Meeting deleted from cloud and registry.',
+        id: targetMeetingId,
+        cloudPersisted: deleted,
+        syncedAt: Date.now(),
+      });
+    }
+
+    if ((action === 'saveLead' || action === 'saveDeal') && (lead || deal)) {
+      const targetLead = lead || deal;
+      registerLead(targetLead);
+      const saved = await saveLeadToCloud(targetLead).catch(() => false);
+      return NextResponse.json({
+        success: true,
+        message: 'Lead/Deal persisted to cloud and registry.',
+        lead: targetLead,
+        cloudPersisted: saved,
+        syncedAt: Date.now(),
+      });
+    }
+
+    if ((action === 'deleteLead' || action === 'deleteDeal') && (id || leadId || dealId || lead?.id || deal?.id)) {
+      const targetLeadId = id || leadId || dealId || lead?.id || deal?.id;
+      deleteLeadFromRegistry(targetLeadId);
+      const deleted = await deleteLeadFromCloud(targetLeadId).catch(() => false);
+      return NextResponse.json({
+        success: true,
+        message: 'Lead/Deal deleted from cloud and registry.',
+        id: targetLeadId,
+        cloudPersisted: deleted,
+        syncedAt: Date.now(),
+      });
+    }
+
+    if (action === 'saveActivity' && activity) {
+      registerActivity(activity);
+      const saved = await saveActivityToCloud(activity).catch(() => false);
+      return NextResponse.json({
+        success: true,
+        message: 'Activity persisted to cloud and registry.',
+        activity,
+        cloudPersisted: saved,
+        syncedAt: Date.now(),
+      });
+    }
+
+    if (action === 'deleteActivity' && (id || activityId || activity?.id)) {
+      const targetActId = id || activityId || activity?.id;
+      deleteActivityFromRegistry(targetActId);
+      const deleted = await deleteActivityFromCloud(targetActId).catch(() => false);
+      return NextResponse.json({
+        success: true,
+        message: 'Activity deleted from cloud and registry.',
+        id: targetActId,
+        cloudPersisted: deleted,
+        syncedAt: Date.now(),
+      });
+    }
+
+    if (action === 'saveEmailRecord' && emailRecord) {
+      registerEmailRecord(emailRecord);
+      const saved = await saveEmailRecordToCloud(emailRecord).catch(() => false);
+      return NextResponse.json({
+        success: true,
+        message: 'Email outreach record persisted to cloud and registry.',
+        emailRecord,
+        cloudPersisted: saved,
+        syncedAt: Date.now(),
+      });
+    }
+
+    if (action === 'deleteEmailRecord' && (id || emailRecordId || recordId || emailRecord?.id)) {
+      const targetEmailId = id || emailRecordId || recordId || emailRecord?.id;
+      deleteEmailRecordFromRegistry(targetEmailId);
+      const deleted = await deleteEmailRecordFromCloud(targetEmailId).catch(() => false);
+      return NextResponse.json({
+        success: true,
+        message: 'Email outreach record deleted from cloud and registry.',
+        id: targetEmailId,
+        cloudPersisted: deleted,
+        syncedAt: Date.now(),
+      });
+    }
+
+    if (action === 'saveBatch') {
+      if (Array.isArray(batchMeetings)) batchMeetings.forEach((m) => registerMeeting(m));
+      if (Array.isArray(batchLeads)) batchLeads.forEach((l) => registerLead(l));
+      if (Array.isArray(batchActivities)) batchActivities.forEach((a) => registerActivity(a));
+      if (Array.isArray(batchEmailRecords)) batchEmailRecords.forEach((r) => registerEmailRecord(r));
+      return NextResponse.json({
+        success: true,
+        message: 'Batch records synchronized.',
+        syncedAt: Date.now(),
+      });
+    }
 
     // 1. Resolve or assemble client object
     let targetClient: Client | null = clientPayload || reg.clients.get(targetClientId) || null;
@@ -177,20 +374,17 @@ export async function POST(req: NextRequest) {
     }
 
     if (!cloudSaved) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: 'Failed to write updates to Cloud Firestore shared database.',
-        },
-        { status: 500 }
-      );
+      console.warn(`[CloudSync] Cloud Firestore offline or unreachable for client ${targetClientId}; persisted to memory registry.`);
     }
 
     return NextResponse.json({
       success: true,
-      message: 'Client data successfully persisted to Cloud Firestore.',
+      message: cloudSaved
+        ? 'Client data successfully persisted to Cloud Firestore.'
+        : 'Client data successfully saved to registry (Cloud Firestore offline).',
       client: targetClient,
       company: targetCompany,
+      cloudPersisted: cloudSaved,
       syncedAt: Date.now(),
     });
   } catch (err: unknown) {

@@ -54,6 +54,12 @@ import { EditClientModal } from './EditClientModal';
 import { DeleteClientModal } from './DeleteClientModal';
 import { ClientPortalManageModal } from './ClientPortalManageModal';
 import { AddClientModal } from './AddClientModal';
+import { OutreachPerformanceCard } from './OutreachPerformanceCard';
+import { MeetingManagementDashboard } from './MeetingManagementDashboard';
+import { SalesPipelineDashboard } from './SalesPipelineDashboard';
+import { EmailOutreachAnalytics } from './EmailOutreachAnalytics';
+import { CombinedOutreachOverview } from './CombinedOutreachOverview';
+import { Meeting, LeadDeal } from '@/types/revrecovery';
 
 type ClientDetailTab =
   | 'overview'
@@ -94,9 +100,22 @@ export const ClientsView: React.FC = () => {
     updateClientPortalSettings,
     setPortalClientId,
     setIsClientPortalMode,
+    addMeeting,
+    updateMeeting,
+    deleteMeeting,
+    addLead,
+    updateLead,
+    deleteLead,
+    activities,
+    logActivity,
+    updateActivity,
+    deleteActivity,
+    getClientPortalData,
+    getEmailOutreachSummary,
   } = useRevRecoveryStore();
 
   const [activeTab, setActiveTab] = useState<ClientDetailTab>('overview');
+  const [outreachChannelView, setOutreachChannelView] = useState<'combined' | 'linkedin' | 'email'>('combined');
   const [editingQuestionnaire, setEditingQuestionnaire] = useState(false);
   const [directoryFilter, setDirectoryFilter] = useState<'active' | 'archived'>('active');
 
@@ -514,9 +533,15 @@ RevRecovery Growth Team`;
         (m) => m.relatedClientId === activeClient.id || m.relatedCompanyId === activeClient.companyId
       )
     : [];
+  const clientActivities = activeClient
+    ? activities.filter(
+        (a) => a.clientId === activeClient.id || a.companyId === activeClient.companyId
+      )
+    : [];
   const clientProjects = activeClient
     ? projects.filter((p) => p.clientId === activeClient.id)
     : [];
+  const clientPortalData = activeClient ? getClientPortalData(activeClient.id) : null;
   const clientPortalUsersList = activeClient
     ? clientPortalUsers.filter(
         (u) =>
@@ -1233,6 +1258,110 @@ RevRecovery Growth Team`;
                     </p>
                   </div>
 
+                  {/* Outreach Channel Switcher */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-2.5 bg-card border border-border rounded-xl">
+                    <div className="flex items-center space-x-2 px-2">
+                      <BarChart2 className="w-4 h-4 text-emerald-500" />
+                      <span className="text-xs font-semibold text-foreground">Outreach View:</span>
+                    </div>
+                    <div className="inline-flex rounded-lg bg-muted p-1 border border-border text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setOutreachChannelView('combined')}
+                        className={`px-3 py-1.5 rounded-md font-medium transition-all ${
+                          outreachChannelView === 'combined'
+                            ? 'bg-indigo-600 text-white shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        Combined Overview
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOutreachChannelView('linkedin')}
+                        className={`px-3 py-1.5 rounded-md font-medium transition-all ${
+                          outreachChannelView === 'linkedin'
+                            ? 'bg-blue-600 text-white shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        LinkedIn Outreach
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOutreachChannelView('email')}
+                        className={`px-3 py-1.5 rounded-md font-medium transition-all ${
+                          outreachChannelView === 'email'
+                            ? 'bg-sky-600 text-white shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        Email Outreach Analytics
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Combined Performance Overview */}
+                  {outreachChannelView === 'combined' && (
+                    <CombinedOutreachOverview
+                      clientId={activeClient.id}
+                      clientName={activeCompany?.name}
+                      linkedInMetrics={clientPortalData?.metrics || activeClient.operationalMetrics || {}}
+                      emailSummary={getEmailOutreachSummary(activeClient.id, 'all')}
+                      onNavigateToLinkedIn={() => setOutreachChannelView('linkedin')}
+                      onNavigateToEmail={() => setOutreachChannelView('email')}
+                    />
+                  )}
+
+                  {/* LinkedIn Outreach Performance Funnel & Editable KPI Targets */}
+                  {outreachChannelView === 'linkedin' && (
+                    <OutreachPerformanceCard
+                      metrics={clientPortalData?.metrics || activeClient.operationalMetrics || {}}
+                      targets={activeClient.portalSettings?.kpiTargets || {}}
+                      canEdit={true}
+                      activities={clientActivities}
+                      teamMembers={teamMembers}
+                      leads={clientLeads}
+                      clientId={activeClient.id}
+                      defaultCompanyName={activeCompany?.name}
+                      onLogActivity={async (actData) => {
+                        if (!activeClient) return;
+                        await logActivity({
+                          ...actData,
+                          clientId: activeClient.id,
+                          companyId: activeClient.companyId || `comp-${activeClient.id}`,
+                        });
+                      }}
+                      onUpdateActivity={async (id, updates) => {
+                        await updateActivity(id, updates);
+                      }}
+                      onDeleteActivity={async (id) => {
+                        await deleteActivity(id);
+                      }}
+                      onUpdateTargets={async (newTargets) => {
+                        if (!activeClient) return;
+                        const currentTargets = activeClient.portalSettings?.kpiTargets || {};
+                        await updateClientPortalSettings(activeClient.id, {
+                          kpiTargets: {
+                            ...currentTargets,
+                            ...newTargets,
+                          },
+                        });
+                      }}
+                      title="LinkedIn Outreach Performance & Conversion Funnel"
+                      subtitle={`Real-time LinkedIn outbound performance metrics, response rates, and KPI delivery targets for ${activeCompany?.name || 'Client'}`}
+                    />
+                  )}
+
+                  {/* Dedicated Email Outreach Analytics */}
+                  {outreachChannelView === 'email' && (
+                    <EmailOutreachAnalytics
+                      clientId={activeClient.id}
+                      clientName={activeCompany?.name}
+                      canEdit={true}
+                    />
+                  )}
+
                   {/* Feedback Alerts */}
                   {metricsError && (
                     <div className="p-3.5 bg-destructive/10 border border-destructive/20 text-destructive rounded-xl text-xs flex items-center gap-2">
@@ -1460,83 +1589,32 @@ RevRecovery Growth Team`;
 
               {/* TAB 4: MEETINGS (AVOID DOUBLE COUNTING) */}
               {activeTab === 'meetings' && (
-                <div className="space-y-6 max-w-4xl">
-                  {/* Summary Bar */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    <div className="p-4 rounded-xl border border-border bg-card shadow-xs">
-                      <span className="text-xs text-muted-foreground font-medium">Meetings Booked</span>
-                      <div className="text-2xl font-bold text-foreground mt-1">
-                        {activeClient.operationalMetrics?.meetingsBooked ?? clientMeetings.length}
-                      </div>
-                      <span className="text-[11px] text-muted-foreground">Verified discovery calls</span>
-                    </div>
-
-                    <div className="p-4 rounded-xl border border-border bg-card shadow-xs">
-                      <span className="text-xs text-muted-foreground font-medium">Meetings Completed</span>
-                      <div className="text-2xl font-bold text-emerald-500 mt-1">
-                        {activeClient.operationalMetrics?.meetingsCompleted ??
-                          clientMeetings.filter((m) => m.outcome === 'Completed').length}
-                      </div>
-                      <span className="text-[11px] text-muted-foreground">Conducted with prospect</span>
-                    </div>
-
-                    <div className="p-4 rounded-xl border border-border bg-card shadow-xs">
-                      <span className="text-xs text-muted-foreground font-medium">Recorded in Calendar</span>
-                      <div className="text-2xl font-bold text-sky-500 mt-1">{clientMeetings.length}</div>
-                      <span className="text-[11px] text-muted-foreground">Unique calendar events</span>
-                    </div>
-                  </div>
-
-                  {/* Meetings List */}
-                  <div className="space-y-3">
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                      Discovery & Kickoff Meetings
-                    </h4>
-
-                    {clientMeetings.length === 0 ? (
-                      <div className="p-8 rounded-xl border border-dashed border-border text-center text-xs text-muted-foreground space-y-2">
-                        <PhoneCall className="w-8 h-8 mx-auto text-muted-foreground/40" />
-                        <p>No meeting events registered yet for {activeCompany.name}.</p>
-                      </div>
-                    ) : (
-                      <div className="border border-border rounded-xl divide-y divide-border overflow-hidden bg-card">
-                        {clientMeetings.map((m) => (
-                          <div key={m.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                            <div className="space-y-1">
-                              <div className="flex items-center gap-2">
-                                <span className="font-bold text-foreground text-sm">{m.title}</span>
-                                <span
-                                  className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
-                                    m.outcome === 'Completed'
-                                      ? 'bg-emerald-500/15 text-emerald-500'
-                                      : 'bg-muted text-muted-foreground'
-                                  }`}
-                                >
-                                  {m.outcome}
-                                </span>
-                              </div>
-                              <div className="flex items-center gap-3 text-muted-foreground text-[11px]">
-                                <span>📅 {m.date} {m.time}</span>
-                                <span>•</span>
-                                <span>Duration: {m.durationMinutes}m</span>
-                                <span>•</span>
-                                <span>Attendees: {m.attendees?.join(', ') || 'Team'}</span>
-                              </div>
-                            </div>
-                            <span className="text-[11px] font-mono text-muted-foreground">
-                              {m.type}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                <div className="space-y-6">
+                  <MeetingManagementDashboard
+                    meetings={clientMeetings}
+                    clientId={activeClient.id}
+                    canEdit={true}
+                    teamMembers={teamMembers}
+                    onAddMeeting={async (m) => {
+                      await addMeeting({
+                        ...m,
+                        relatedClientId: activeClient.id,
+                        relatedCompanyId: activeCompany?.id,
+                      });
+                    }}
+                    onUpdateMeeting={async (id, updates) => {
+                      await updateMeeting(id, updates);
+                    }}
+                    onDeleteMeeting={async (id) => {
+                      await deleteMeeting(id);
+                    }}
+                  />
                 </div>
               )}
 
               {/* TAB 5: DEALS & REVENUE (INTERNAL CRM FINANCIALS) */}
               {activeTab === 'deals' && (
-                <div className="space-y-6 max-w-4xl">
+                <div className="space-y-6">
                   {/* Financial Governance Alert */}
                   <div className="p-4 rounded-xl border border-amber-500/30 bg-amber-500/5 space-y-1">
                     <div className="flex items-center gap-2 text-amber-500 font-bold text-xs uppercase tracking-wider">
@@ -1549,73 +1627,25 @@ RevRecovery Growth Team`;
                     </p>
                   </div>
 
-                  {/* Revenue Summary */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    <div className="p-4 rounded-xl border border-border bg-card shadow-xs">
-                      <span className="text-xs text-muted-foreground font-medium">Monthly Retainer</span>
-                      <div className="text-2xl font-bold text-foreground mt-1">
-                        ${activeClient.monthlyValue?.toLocaleString()}/mo
-                      </div>
-                      <span className="text-[11px] text-muted-foreground">Contractual revenue</span>
-                    </div>
-
-                    <div className="p-4 rounded-xl border border-border bg-card shadow-xs">
-                      <span className="text-xs text-muted-foreground font-medium">Deals Closed</span>
-                      <div className="text-2xl font-bold text-emerald-500 mt-1">
-                        {activeClient.operationalMetrics?.dealsClosed ??
-                          clientLeads.filter((l) => l.stage === 'Won').length}
-                      </div>
-                      <span className="text-[11px] text-muted-foreground">Attributed client wins</span>
-                    </div>
-
-                    <div className="p-4 rounded-xl border border-border bg-card shadow-xs">
-                      <span className="text-xs text-muted-foreground font-medium">Revenue Generated</span>
-                      <div className="text-2xl font-bold text-amber-500 mt-1">
-                        ${(
-                          activeClient.operationalMetrics?.revenueGenerated ??
-                          clientLeads
-                            .filter((l) => l.stage === 'Won')
-                            .reduce((sum, l) => sum + (l.value || 0), 0)
-                        ).toLocaleString()}
-                      </div>
-                      <span className="text-[11px] text-muted-foreground">Pipeline conversion value</span>
-                    </div>
-                  </div>
-
-                  {/* Pipeline / Deals Table */}
-                  <div className="space-y-3">
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                      Associated Leads & Deals ({clientLeads.length})
-                    </h4>
-
-                    {clientLeads.length === 0 ? (
-                      <div className="p-8 rounded-xl border border-dashed border-border text-center text-xs text-muted-foreground space-y-2">
-                        <DollarSign className="w-8 h-8 mx-auto text-muted-foreground/40" />
-                        <p>No individual leads or deals recorded for {activeCompany.name}.</p>
-                      </div>
-                    ) : (
-                      <div className="border border-border rounded-xl divide-y divide-border overflow-hidden bg-card">
-                        {clientLeads.map((l) => (
-                          <div key={l.id} className="p-3.5 flex items-center justify-between text-xs">
-                            <div>
-                              <div className="flex items-center gap-2">
-                                <span className="font-semibold text-foreground">{l.title}</span>
-                                <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-accent/15 text-accent">
-                                  {l.stage}
-                                </span>
-                              </div>
-                              <span className="text-[11px] text-muted-foreground">
-                                Owner: {l.assignedTo || 'Team'} • Added {new Date(l.createdAt).toLocaleDateString()}
-                              </span>
-                            </div>
-                            <span className="font-bold font-mono text-foreground">
-                              ${(l.value || 0).toLocaleString()}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                  <SalesPipelineDashboard
+                    deals={clientLeads}
+                    clientId={activeClient.id}
+                    canEdit={true}
+                    teamMembers={teamMembers}
+                    onAddDeal={async (d) => {
+                      await addLead({
+                        ...d,
+                        clientId: activeClient.id,
+                        companyId: activeCompany?.id,
+                      });
+                    }}
+                    onUpdateDeal={async (id, updates) => {
+                      await updateLead(id, updates);
+                    }}
+                    onDeleteDeal={async (id) => {
+                      await deleteLead(id);
+                    }}
+                  />
                 </div>
               )}
 

@@ -18,6 +18,7 @@ import {
   CustomModule,
   CustomRecord,
   ClientPortalUser,
+  EmailOutreachStatsRecord,
 } from '@/types/revrecovery';
 import {
   SEED_COMPANIES,
@@ -60,10 +61,11 @@ export interface RevRecoveryDB extends DBSchema {
   outreachSources: { key: string; value: OutreachSourceConfig };
   customModules: { key: string; value: CustomModule };
   customRecords: { key: string; value: CustomRecord };
+  emailOutreachRecords: { key: string; value: EmailOutreachStatsRecord };
 }
 
 const DB_NAME = 'revrecovery_os_v2';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 let dbPromise: Promise<IDBPDatabase<RevRecoveryDB>> | null = null;
 
@@ -90,6 +92,7 @@ export function getRevDB() {
         if (!db.objectStoreNames.contains('outreachSources')) db.createObjectStore('outreachSources', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('customModules')) db.createObjectStore('customModules', { keyPath: 'id' });
         if (!db.objectStoreNames.contains('customRecords')) db.createObjectStore('customRecords', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('emailOutreachRecords')) db.createObjectStore('emailOutreachRecords', { keyPath: 'id' });
       },
     });
   }
@@ -115,6 +118,7 @@ export interface RevRecoveryDataBundle {
   outreachSources: OutreachSourceConfig[];
   customModules: CustomModule[];
   customRecords: CustomRecord[];
+  emailOutreachRecords: EmailOutreachStatsRecord[];
 }
 
 // Demo IDs that were preloaded in older versions and should be cleanly migrated away
@@ -134,16 +138,43 @@ const DEMO_IDS = new Set([
 async function cleanDemoDataMigration(db: IDBPDatabase<RevRecoveryDB>): Promise<void> {
   const storesToClean: (keyof RevRecoveryDB)[] = [
     'companies', 'contacts', 'leads', 'clients', 'projects',
-    'tasks', 'meetings', 'proposals', 'contentItems', 'teamMembers',
+    'tasks', 'meetings', 'proposals', 'contentItems', 'teamMembers', 'activities',
   ];
 
   try {
     for (const store of storesToClean) {
-      const all = await db.getAll(store as any);
-      for (const item of all) {
-        const id = (item as any)?.id;
-        if (id && DEMO_IDS.has(id)) {
-          await db.delete(store as any, id);
+      if (db.objectStoreNames.contains(store as any)) {
+        const all = await db.getAll(store as any);
+        for (const item of all) {
+          const id = (item as any)?.id;
+          if (id && DEMO_IDS.has(id)) {
+            await db.delete(store as any, id);
+          }
+        }
+      }
+    }
+
+    // Clean any legacy demo operational metrics from client-syscraft or any client in IndexedDB
+    if (db.objectStoreNames.contains('clients')) {
+      const clients = await db.getAll('clients');
+      for (const c of clients) {
+        if (
+          c.operationalMetrics &&
+          (c.operationalMetrics.targetAccounts === 450 || c.operationalMetrics.id === 'op-syscraft-1')
+        ) {
+          c.operationalMetrics = {
+            ...c.operationalMetrics,
+            targetAccounts: 0,
+            contactsReached: 0,
+            totalReplies: 0,
+            positiveReplies: 0,
+            qualifiedProspects: 0,
+            meetingsBooked: 0,
+            meetingsCompleted: 0,
+            dealsClosed: 0,
+            revenueGenerated: 0,
+          };
+          await db.put('clients', c);
         }
       }
     }
@@ -174,6 +205,7 @@ export async function fetchRevRecoveryData(): Promise<RevRecoveryDataBundle> {
       outreachSources: DEFAULT_OUTREACH_SOURCES,
       customModules: SEED_CUSTOM_MODULES,
       customRecords: SEED_CUSTOM_RECORDS,
+      emailOutreachRecords: [],
     };
   }
 
@@ -199,6 +231,12 @@ export async function fetchRevRecoveryData(): Promise<RevRecoveryDataBundle> {
     let outreachSources = await db.getAll('outreachSources');
     let customModules = await db.getAll('customModules');
     let customRecords = await db.getAll('customRecords');
+    let emailOutreachRecords: EmailOutreachStatsRecord[] = [];
+    try {
+      emailOutreachRecords = await db.getAll('emailOutreachRecords');
+    } catch (e) {
+      emailOutreachRecords = [];
+    }
 
     // Ensure integrations exist
     if (integrations.length === 0) {
@@ -279,6 +317,7 @@ export async function fetchRevRecoveryData(): Promise<RevRecoveryDataBundle> {
       outreachSources,
       customModules,
       customRecords,
+      emailOutreachRecords,
     };
   } catch (err) {
     console.error('Failed to load RevRecovery OS data from IndexedDB, falling back to clean seed:', err);
@@ -301,6 +340,7 @@ export async function fetchRevRecoveryData(): Promise<RevRecoveryDataBundle> {
       outreachSources: DEFAULT_OUTREACH_SOURCES,
       customModules: SEED_CUSTOM_MODULES,
       customRecords: SEED_CUSTOM_RECORDS,
+      emailOutreachRecords: [],
     };
   }
 }

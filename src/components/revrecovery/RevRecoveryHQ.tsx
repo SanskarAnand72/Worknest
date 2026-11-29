@@ -38,6 +38,9 @@ import {
   VerifyCompanyModal,
 } from './QuickModals';
 import { CustomSourceModal } from './CustomSourceModal';
+import { OutreachPerformanceCard } from './OutreachPerformanceCard';
+import { EmailOutreachAnalytics } from './EmailOutreachAnalytics';
+import { CombinedOutreachOverview } from './CombinedOutreachOverview';
 import { LeadDeal, Company, Meeting, Proposal } from '@/types/revrecovery';
 
 export const RevRecoveryHQ: React.FC = () => {
@@ -56,7 +59,13 @@ export const RevRecoveryHQ: React.FC = () => {
     setActiveModule,
     setSelectedLeadId,
     changeLeadStage,
+    logActivity,
+    updateActivity,
+    deleteActivity,
+    getEmailOutreachSummary,
   } = useRevRecoveryStore();
+
+  const [outreachChannelView, setOutreachChannelView] = useState<'combined' | 'linkedin' | 'email'>('combined');
 
   // Modals state
   const [addLeadOpen, setAddLeadOpen] = useState(false);
@@ -398,78 +407,129 @@ export const RevRecoveryHQ: React.FC = () => {
             </div>
           </div>
 
-          {/* SECTION B: OUTREACH PERFORMANCE (Derived strictly from activities!) */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-sm font-bold text-foreground flex items-center gap-2">
-                  <Send className="w-4 h-4 text-accent" /> B. Outreach Activity Performance
-                </h2>
-                <p className="text-xs text-muted-foreground">
-                  Tracked strictly from logged activity events (connection requests, messages, replies, follow-ups).
-                </p>
+          {/* SECTION B: OUTREACH PERFORMANCE & CONVERSION FUNNEL */}
+          <div className="space-y-4">
+            {/* Channel View Switcher */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-2.5 bg-card border border-border rounded-xl">
+              <div className="flex items-center space-x-2 px-2">
+                <Layers className="w-4 h-4 text-primary" />
+                <span className="text-xs font-semibold text-foreground">Outreach Intelligence View:</span>
               </div>
-            </div>
-
-            <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-9 gap-2.5 text-xs">
-              <div className="p-3.5 rounded-xl border border-border bg-card space-y-1 shadow-2xs">
-                <span className="text-[10px] text-muted-foreground block">Conn. Requests Sent</span>
-                <span className="text-lg font-bold font-mono text-foreground">{connRequestsSent}</span>
-              </div>
-
-              <div className="p-3.5 rounded-xl border border-border bg-card space-y-1 shadow-2xs">
-                <span className="text-[10px] text-muted-foreground block">Conn. Accepted</span>
-                <span className="text-lg font-bold font-mono text-emerald-500">{connRequestsAccepted}</span>
-              </div>
-
-              <div className="p-3.5 rounded-xl border border-border bg-card space-y-1 shadow-2xs">
-                <span className="text-[10px] text-muted-foreground block">Messages Sent</span>
-                <span className="text-lg font-bold font-mono text-blue-500">{messagesSent}</span>
-              </div>
-
-              <div className="p-3.5 rounded-xl border border-border bg-card space-y-1 shadow-2xs">
-                <span className="text-[10px] text-muted-foreground block">Replies Received</span>
-                <span className="text-lg font-bold font-mono text-cyan-500">{repliesReceived}</span>
-              </div>
-
-              <div className="p-3.5 rounded-xl border border-border bg-card space-y-1 shadow-2xs">
-                <span className="text-[10px] text-muted-foreground block">Positive Replies</span>
-                <span className="text-lg font-bold font-mono text-purple-500">{positiveReplies}</span>
-              </div>
-
-              <div className="p-3.5 rounded-xl border border-border bg-card space-y-1 shadow-2xs">
-                <span className="text-[10px] text-muted-foreground block">Interested Prospects</span>
-                <span className="text-lg font-bold font-mono text-indigo-500">{interestedLeads.length}</span>
-              </div>
-
-              <div className="p-3.5 rounded-xl border border-border bg-card space-y-1 shadow-2xs">
-                <span className="text-[10px] text-muted-foreground block">Follow-ups Due</span>
-                <span className={`text-lg font-bold font-mono ${totalFollowupsDue > 0 ? 'text-rose-500' : 'text-muted-foreground'}`}>
-                  {totalFollowupsDue}
-                </span>
-              </div>
-
-              <div className="p-3.5 rounded-xl border border-border bg-card space-y-1 shadow-2xs">
-                <span className="text-[10px] text-muted-foreground block">Meetings Booked</span>
-                <span className="text-lg font-bold font-mono text-pink-500">{meetingsBookedCount}</span>
-              </div>
-
-              <div className="p-3.5 rounded-xl border border-border bg-card space-y-1 shadow-2xs">
-                <span className="text-[10px] text-muted-foreground block">Meetings Attended</span>
-                <span className="text-lg font-bold font-mono text-emerald-500">{meetingsAttendedCount}</span>
-              </div>
-            </div>
-
-            {activities.length === 0 && (
-              <div className="p-3 rounded-lg bg-muted/20 border border-border text-[11px] text-muted-foreground flex items-center justify-between">
-                <span>No outreach activities logged yet. Quick actions like "Log Message Sent" or "Log Reply" in CRM update these live metrics.</span>
+              <div className="inline-flex rounded-lg bg-muted p-1 border border-border text-xs">
                 <button
-                  onClick={() => setActiveModule('crm')}
-                  className="text-accent font-semibold hover:underline shrink-0"
+                  onClick={() => setOutreachChannelView('combined')}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-all ${
+                    outreachChannelView === 'combined'
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
                 >
-                  Open CRM →
+                  Combined Overview
+                </button>
+                <button
+                  onClick={() => setOutreachChannelView('linkedin')}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-all ${
+                    outreachChannelView === 'linkedin'
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  LinkedIn Outreach
+                </button>
+                <button
+                  onClick={() => setOutreachChannelView('email')}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-all ${
+                    outreachChannelView === 'email'
+                      ? 'bg-sky-600 text-white shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  Email Outreach Analytics
                 </button>
               </div>
+            </div>
+
+            {/* Combined Overview */}
+            {outreachChannelView === 'combined' && (
+              <CombinedOutreachOverview
+                linkedInMetrics={{
+                  connectionRequestsSent: connRequestsSent,
+                  connectionRequestsAccepted: connRequestsAccepted,
+                  messagesSent: messagesSent,
+                  repliesReceived: repliesReceived,
+                  positiveReplies: positiveReplies,
+                  qualifiedProspects: qualifiedLeads.length,
+                  meetingsBooked: meetingsBookedCount,
+                  totalMeetingsBooked: meetingsBookedCount,
+                  acceptanceRate:
+                    connRequestsSent > 0 ? Number(((connRequestsAccepted / connRequestsSent) * 100).toFixed(1)) : 0,
+                  replyRate: messagesSent > 0 ? Number(((repliesReceived / messagesSent) * 100).toFixed(1)) : 0,
+                  positiveReplyRate:
+                    repliesReceived > 0
+                      ? Number(((positiveReplies / repliesReceived) * 100).toFixed(1))
+                      : 0,
+                  dealsWon: filteredLeads.filter((l) => l.stage === 'Won').length,
+                  totalRevenueGenerated: filteredLeads
+                    .filter((l) => l.stage === 'Won')
+                    .reduce((acc, l) => acc + (l.value || 0), 0),
+                }}
+                emailSummary={getEmailOutreachSummary(undefined, 'all')}
+                onNavigateToLinkedIn={() => setOutreachChannelView('linkedin')}
+                onNavigateToEmail={() => setOutreachChannelView('email')}
+              />
+            )}
+
+            {/* LinkedIn Performance Card */}
+            {outreachChannelView === 'linkedin' && (
+              <OutreachPerformanceCard
+                metrics={{
+                  connectionRequestsSent: connRequestsSent,
+                  connectionRequestsAccepted: connRequestsAccepted,
+                  messagesSent: messagesSent,
+                  repliesReceived: repliesReceived,
+                  positiveReplies: positiveReplies,
+                  qualifiedProspects: qualifiedLeads.length,
+                  meetingsBooked: meetingsBookedCount,
+                  acceptanceRate:
+                    connRequestsSent > 0 ? Number(((connRequestsAccepted / connRequestsSent) * 100).toFixed(1)) : 0,
+                  replyRate: messagesSent > 0 ? Number(((repliesReceived / messagesSent) * 100).toFixed(1)) : 0,
+                  positiveReplyRate:
+                    repliesReceived > 0
+                      ? Number(((positiveReplies / repliesReceived) * 100).toFixed(1))
+                      : messagesSent > 0
+                      ? Number(((positiveReplies / messagesSent) * 100).toFixed(1))
+                      : 0,
+                }}
+                targets={{
+                  connectionRequestsSent: 500,
+                  connectionRequestsAccepted: 150,
+                  messagesSent: 500,
+                  repliesReceived: 75,
+                  positiveReplies: 30,
+                  monthlyQualified: 30,
+                  monthlyMeetings: 15,
+                }}
+                canEdit={true}
+                activities={filteredActivities}
+                teamMembers={teamMembers}
+                leads={filteredLeads}
+                onLogActivity={async (data) => {
+                  await logActivity(data);
+                }}
+                onUpdateActivity={async (id, updates) => {
+                  await updateActivity(id, updates);
+                }}
+                onDeleteActivity={async (id) => {
+                  await deleteActivity(id);
+                }}
+                title="LinkedIn Outreach Performance & Conversion Funnel"
+                subtitle="Real-time outbound performance metrics, response rates, and KPI delivery tracked strictly from logged activity events"
+              />
+            )}
+
+            {/* Email Outreach Analytics */}
+            {outreachChannelView === 'email' && (
+              <EmailOutreachAnalytics canEdit={true} />
             )}
           </div>
 
@@ -552,13 +612,22 @@ export const RevRecoveryHQ: React.FC = () => {
                     Discovery sessions, kickoff calls, attendance and cancellation ratios.
                   </p>
                 </div>
-                <button
-                  onClick={() => setAddMeetingOpen(true)}
-                  className="px-2.5 py-1 rounded-lg bg-pink-500/15 text-pink-500 hover:bg-pink-500/20 text-xs font-semibold flex items-center gap-1"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Book</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => setActiveModule('meetings')}
+                    className="px-2.5 py-1 rounded-lg border border-border hover:bg-muted text-xs font-semibold flex items-center gap-1 text-muted-foreground hover:text-foreground transition-colors"
+                  >
+                    <span>Full Calendar</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={() => setAddMeetingOpen(true)}
+                    className="px-2.5 py-1 rounded-lg bg-pink-500/15 text-pink-500 hover:bg-pink-500/20 text-xs font-semibold flex items-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Book</span>
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">

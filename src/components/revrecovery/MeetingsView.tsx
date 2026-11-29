@@ -21,19 +21,23 @@ import {
 } from 'lucide-react';
 import { Meeting, MeetingType, MeetingActionItem } from '@/types/revrecovery';
 import { AddMeetingModal } from './QuickModals';
+import { MeetingManagementDashboard } from './MeetingManagementDashboard';
 
 export const MeetingsView: React.FC = () => {
   const {
     meetings,
     selectedMeetingId,
     setSelectedMeetingId,
+    addMeeting,
     updateMeeting,
+    deleteMeeting,
     convertActionItemToTask,
     teamMembers,
     companies,
     setActiveModule,
   } = useRevRecoveryStore();
 
+  const [viewMode, setViewMode] = useState<'calendar' | 'decisions'>('calendar');
   const [addMeetingOpen, setAddMeetingOpen] = useState(false);
   const [newActionItemTitle, setNewActionItemTitle] = useState('');
   const [actionItemOwner, setActionItemOwner] = useState(teamMembers[0]?.name || 'Sanskar Anand');
@@ -85,13 +89,39 @@ export const MeetingsView: React.FC = () => {
           </p>
         </div>
 
-        <button
-          onClick={() => setAddMeetingOpen(true)}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent text-accent-foreground text-xs font-medium hover:opacity-90 shadow-sm transition-opacity"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          + Schedule Meeting
-        </button>
+        <div className="flex items-center gap-2.5">
+          {/* View mode switcher */}
+          <div className="flex items-center bg-muted/60 p-0.5 rounded-xl border border-border text-xs">
+            <button
+              onClick={() => setViewMode('calendar')}
+              className={`px-3 py-1 rounded-lg font-medium transition-colors ${
+                viewMode === 'calendar'
+                  ? 'bg-card text-foreground shadow-xs font-semibold'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              Calendar & Pipeline View
+            </button>
+            <button
+              onClick={() => setViewMode('decisions')}
+              className={`px-3 py-1 rounded-lg font-medium transition-colors ${
+                viewMode === 'decisions'
+                  ? 'bg-card text-foreground shadow-xs font-semibold'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              Strategic Decision Log
+            </button>
+          </div>
+
+          <button
+            onClick={() => setAddMeetingOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent text-accent-foreground text-xs font-medium hover:opacity-90 shadow-sm transition-opacity"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            + Schedule Meeting
+          </button>
+        </div>
       </div>
 
       {convertNotice && (
@@ -110,7 +140,25 @@ export const MeetingsView: React.FC = () => {
       )}
 
       {/* Main Layout */}
-      <div className="flex-1 flex overflow-hidden">
+      {viewMode === 'calendar' ? (
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-background">
+          <MeetingManagementDashboard
+            meetings={meetings}
+            canEdit={true}
+            teamMembers={teamMembers}
+            onAddMeeting={async (m) => {
+              await addMeeting(m);
+            }}
+            onUpdateMeeting={async (id, updates) => {
+              await updateMeeting(id, updates);
+            }}
+            onDeleteMeeting={async (id) => {
+              await deleteMeeting(id);
+            }}
+          />
+        </div>
+      ) : (
+        <div className="flex-1 flex overflow-hidden">
         {/* Left Meeting List */}
         <div className="w-80 border-r border-border bg-muted/20 flex flex-col overflow-y-auto shrink-0">
           <div className="p-3 border-b border-border bg-card text-xs font-semibold text-muted-foreground uppercase tracking-wide">
@@ -312,6 +360,7 @@ export const MeetingsView: React.FC = () => {
           </div>
         )}
       </div>
+      )}
 
       <AddMeetingModal isOpen={addMeetingOpen} onClose={() => setAddMeetingOpen(false)} />
     </div>

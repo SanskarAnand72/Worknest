@@ -7,6 +7,7 @@ import {
   Project,
   RevTask,
   Meeting,
+  MeetingOutcome,
   Proposal,
   ContentItem,
   IntegrationConfig,
@@ -30,6 +31,8 @@ import {
   normalizeRole,
   ClientOperationalMetrics,
   PortalAccessStatus,
+  EmailOutreachStatsRecord,
+  EmailOutreachMetricsSummary,
 } from '@/types/revrecovery';
 import {
   fetchRevRecoveryData,
@@ -72,6 +75,9 @@ interface RevRecoveryState {
   customRecords: CustomRecord[];
   selectedCustomModuleId: string | null;
   selectedCustomRecordId: string | null;
+
+  // Email Outreach Records
+  emailOutreachRecords: EmailOutreachStatsRecord[];
 
   // Client Portal & Isolated Experience State
   portalClientId: string | null;
@@ -172,6 +178,22 @@ interface RevRecoveryState {
       revenueGenerated?: number;
       targetAccounts?: number;
       contactsReached?: number;
+      connectionRequestsSent?: number;
+      connectionRequestsAccepted?: number;
+      messagesSent?: number;
+      acceptanceRate?: number;
+      replyRate?: number;
+      positiveReplyRate?: number;
+      totalMeetingsBooked?: number;
+      meetingsUpcoming?: number;
+      meetingsCancelled?: number;
+      meetingsRescheduled?: number;
+      meetingsPending?: number;
+      dealsWon?: number;
+      dealsLost?: number;
+      dealsInProgress?: number;
+      totalRevenueGenerated?: number;
+      potentialDealValue?: number;
     };
     leads: LeadDeal[];
     meetings: Meeting[];
@@ -229,6 +251,7 @@ interface RevRecoveryState {
 
   // Activity Tracking Actions
   logActivity: (activity: Omit<LeadActivity, 'id' | 'createdAt'>) => Promise<LeadActivity>;
+  updateActivity: (id: string, updates: Partial<LeadActivity>) => Promise<LeadActivity | undefined>;
   deleteActivity: (id: string) => Promise<void>;
 
   // Outreach Sources Management Actions
@@ -247,6 +270,16 @@ interface RevRecoveryState {
   updateCustomRecord: (id: string, updates: Partial<CustomRecord>) => Promise<void>;
   deleteCustomRecord: (id: string) => Promise<void>;
   archiveCustomRecord: (id: string) => Promise<void>;
+
+  // Email Outreach Analytics Actions
+  addEmailOutreachRecord: (data: Omit<EmailOutreachStatsRecord, 'id' | 'createdAt' | 'updatedAt'>) => Promise<EmailOutreachStatsRecord>;
+  updateEmailOutreachRecord: (id: string, updates: Partial<EmailOutreachStatsRecord>) => Promise<EmailOutreachStatsRecord | undefined>;
+  deleteEmailOutreachRecord: (id: string) => Promise<void>;
+  getEmailOutreachSummary: (
+    clientId?: string,
+    dateFilter?: 'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom',
+    customRange?: { start: string; end: string }
+  ) => EmailOutreachMetricsSummary;
 
   // CSV Import / Export
   importLeadsFromCSV: (csvText: string) => { imported: number; duplicates: number; errors: string[] };
@@ -293,6 +326,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
   customRecords: [],
   selectedCustomModuleId: null,
   selectedCustomRecordId: null,
+  emailOutreachRecords: [],
 
   // Client Portal & Isolated Experience State
   portalClientId: null,
@@ -332,6 +366,21 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
           const raw = localStorage.getItem('revrecovery_portal_session');
           if (raw) {
             const sess = JSON.parse(raw);
+            if (sess.client?.operationalMetrics?.targetAccounts === 450) {
+              sess.client.operationalMetrics = {
+                ...sess.client.operationalMetrics,
+                targetAccounts: 0,
+                contactsReached: 0,
+                totalReplies: 0,
+                positiveReplies: 0,
+                qualifiedProspects: 0,
+                meetingsBooked: 0,
+                meetingsCompleted: 0,
+                dealsClosed: 0,
+                revenueGenerated: 0,
+              };
+              localStorage.setItem('revrecovery_portal_session', JSON.stringify(sess));
+            }
             if (sess.client && !mergedClients.some((c) => c.id === sess.client.id)) {
               mergedClients.push(sess.client);
             }
@@ -348,12 +397,37 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         } catch (e) {}
       }
 
+      // Ensure any legacy demo operational metrics are zeroed out
+      const sanitizedClients = mergedClients.map((c) => {
+        if (
+          c.operationalMetrics &&
+          (c.operationalMetrics.targetAccounts === 450 || c.operationalMetrics.id === 'op-syscraft-1')
+        ) {
+          return {
+            ...c,
+            operationalMetrics: {
+              ...c.operationalMetrics,
+              targetAccounts: 0,
+              contactsReached: 0,
+              totalReplies: 0,
+              positiveReplies: 0,
+              qualifiedProspects: 0,
+              meetingsBooked: 0,
+              meetingsCompleted: 0,
+              dealsClosed: 0,
+              revenueGenerated: 0,
+            },
+          };
+        }
+        return c;
+      });
+
       set({
         isInitialized: true,
         companies: mergedCompanies,
         contacts: data.contacts,
         leads: data.leads,
-        clients: mergedClients,
+        clients: sanitizedClients,
         clientPortalUsers: data.clientPortalUsers || [],
         portalClientId: sessionClientId || get().portalClientId,
         portalClientUser: sessionUser || get().portalClientUser,
@@ -375,6 +449,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         outreachSources: data.outreachSources || [],
         customModules: data.customModules || [],
         customRecords: data.customRecords || [],
+        emailOutreachRecords: data.emailOutreachRecords || [],
       });
     } catch (err) {
       console.error('Failed to init RevRecovery store', err);
@@ -449,6 +524,55 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
             client: data.client,
             company: data.company,
           });
+
+          // Merge client's meetings if returned
+          if (Array.isArray(data.meetings)) {
+            const currentMeetings = get().meetings;
+            const updatedMeetings = [...currentMeetings];
+            data.meetings.forEach((m: Meeting) => {
+              const idx = updatedMeetings.findIndex((x) => x.id === m.id);
+              if (idx >= 0) updatedMeetings[idx] = { ...updatedMeetings[idx], ...m };
+              else updatedMeetings.push(m);
+            });
+            set({ meetings: updatedMeetings });
+          }
+
+          // Merge client's leads/deals if returned
+          if (Array.isArray(data.leads)) {
+            const currentLeads = get().leads;
+            const updatedLeads = [...currentLeads];
+            data.leads.forEach((l: LeadDeal) => {
+              const idx = updatedLeads.findIndex((x) => x.id === l.id);
+              if (idx >= 0) updatedLeads[idx] = { ...updatedLeads[idx], ...l };
+              else updatedLeads.push(l);
+            });
+            set({ leads: updatedLeads });
+          }
+
+          // Merge client's activities if returned
+          if (Array.isArray(data.activities)) {
+            const currentActivities = get().activities;
+            const updatedActivities = [...currentActivities];
+            data.activities.forEach((a: LeadActivity) => {
+              const idx = updatedActivities.findIndex((x) => x.id === a.id);
+              if (idx >= 0) updatedActivities[idx] = { ...updatedActivities[idx], ...a };
+              else updatedActivities.push(a);
+            });
+            set({ activities: updatedActivities });
+          }
+
+          // Merge client's emailRecords if returned
+          if (Array.isArray(data.emailRecords)) {
+            const currentEmailRecords = get().emailOutreachRecords;
+            const updatedEmailRecords = [...currentEmailRecords];
+            data.emailRecords.forEach((er: EmailOutreachStatsRecord) => {
+              const idx = updatedEmailRecords.findIndex((x) => x.id === er.id);
+              if (idx >= 0) updatedEmailRecords[idx] = { ...updatedEmailRecords[idx], ...er };
+              else updatedEmailRecords.push(er);
+            });
+            set({ emailOutreachRecords: updatedEmailRecords });
+          }
+
           return data;
         }
       }
@@ -566,14 +690,18 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
 
   // Lead Actions
   addLead: async (data) => {
+    const stageVal = data.stage || 'New';
+    const resolvedDealStatus = data.dealStatus ||
+      (stageVal === 'Won' ? 'Won' : stageVal === 'Lost' || stageVal === 'Disqualified' ? 'Lost' : 'In Progress');
+
     const newLead: LeadDeal = {
-      id: generateId(),
+      id: (data as any).id || generateId(),
       companyId: data.companyId || '',
       clientId: data.clientId,
       primaryContactId: data.primaryContactId,
-      title: data.title || 'New Outbound Opportunity',
-      stage: data.stage || 'New',
-      value: data.value || 5000,
+      title: data.title || (data.prospectName ? `${data.prospectName} Opportunity` : 'New Outbound Opportunity'),
+      stage: stageVal,
+      value: data.value ?? 5000,
       currency: data.currency || 'USD',
       assignedTo: data.assignedTo || 'Sanskar Anand',
       nextFollowUpDate: data.nextFollowUpDate || new Date().toISOString().split('T')[0],
@@ -585,29 +713,73 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       expectedValue: data.expectedValue || (data.value ? data.value * 0.3 : 1500),
       notes: data.notes || '',
       customFields: data.customFields || {},
-      createdAt: Date.now(),
+      dealStatus: resolvedDealStatus,
+      closingDate: data.closingDate,
+      prospectName: data.prospectName || '',
+      companyName: data.companyName || '',
+      createdAt: (data as any).createdAt || Date.now(),
       updatedAt: Date.now(),
     };
 
     const updated = [newLead, ...get().leads];
     set({ leads: updated });
     await saveEntityToRevDB('leads', newLead);
+
+    if (typeof window !== 'undefined' && newLead.clientId) {
+      fetch('/api/client-portal/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'saveLead', lead: newLead, clientId: newLead.clientId }),
+      }).catch(() => {});
+    }
+
     return newLead;
   },
 
   updateLead: async (id, updates) => {
+    let resolvedStatus = updates.dealStatus;
+    if (!resolvedStatus && updates.stage) {
+      if (updates.stage === 'Won') resolvedStatus = 'Won';
+      else if (updates.stage === 'Lost' || updates.stage === 'Disqualified') resolvedStatus = 'Lost';
+    }
+
     const updated = get().leads.map((l) =>
-      l.id === id ? { ...l, ...updates, updatedAt: Date.now() } : l
+      l.id === id
+        ? {
+            ...l,
+            ...updates,
+            dealStatus: resolvedStatus || l.dealStatus || 'In Progress',
+            updatedAt: Date.now(),
+          }
+        : l
     );
     set({ leads: updated });
     const target = updated.find((l) => l.id === id);
-    if (target) await saveEntityToRevDB('leads', target);
+    if (target) {
+      await saveEntityToRevDB('leads', target);
+      if (typeof window !== 'undefined' && target.clientId) {
+        fetch('/api/client-portal/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'saveLead', lead: target, clientId: target.clientId }),
+        }).catch(() => {});
+      }
+    }
   },
 
   deleteLead: async (id) => {
+    const existing = get().leads.find((l) => l.id === id);
     const updated = get().leads.filter((l) => l.id !== id);
     set({ leads: updated });
     await deleteEntityFromRevDB('leads', id);
+
+    if (typeof window !== 'undefined' && existing?.clientId) {
+      fetch('/api/client-portal/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'deleteLead', id, clientId: existing.clientId }),
+      }).catch(() => {});
+    }
   },
 
   changeLeadStage: async (id, stage) => {
@@ -745,8 +917,8 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       companyId: data.companyId || '',
       primaryContactId: data.primaryContactId,
       contactEmail: data.contactEmail || contact?.email || '',
-      portalAccessStatus: 'Not Invited',
-      portalUserIds: [],
+      portalAccessStatus: data.portalAccessStatus || 'Not Invited',
+      portalUserIds: data.portalUserIds || [],
       servicesPurchased: data.servicesPurchased || ['Lead Research', 'Outbound Outreach'],
       commercialTerms: data.commercialTerms || '$5,000/mo retainer',
       contractStatus: data.contractStatus || 'Active',
@@ -818,24 +990,25 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     };
 
     const currentMonthYear = new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
-    const current = client.operationalMetrics || {
-      id: generateId(),
+    const currentRaw = client.operationalMetrics || {};
+    const current: ClientOperationalMetrics = {
+      id: currentRaw.id || generateId(),
       clientId,
-      reportingPeriod: currentMonthYear,
-      campaignStatus: 'Active' as const,
-      targetAccounts: 0,
-      contactsReached: 0,
-      totalReplies: 0,
-      positiveReplies: 0,
-      qualifiedProspects: 0,
-      meetingsBooked: 0,
-      meetingsCompleted: 0,
-      dealsClosed: 0,
-      revenueGenerated: 0,
-      internalNotes: '',
-      updatedBy: 'RevRecovery Team',
-      updatedAt: Date.now(),
-      createdAt: Date.now(),
+      reportingPeriod: currentRaw.reportingPeriod || currentMonthYear,
+      campaignStatus: currentRaw.campaignStatus || 'Active',
+      targetAccounts: currentRaw.targetAccounts ?? 0,
+      contactsReached: currentRaw.contactsReached ?? 0,
+      totalReplies: currentRaw.totalReplies ?? 0,
+      positiveReplies: currentRaw.positiveReplies ?? 0,
+      qualifiedProspects: currentRaw.qualifiedProspects ?? 0,
+      meetingsBooked: currentRaw.meetingsBooked ?? 0,
+      meetingsCompleted: currentRaw.meetingsCompleted ?? 0,
+      dealsClosed: currentRaw.dealsClosed ?? 0,
+      revenueGenerated: currentRaw.revenueGenerated ?? 0,
+      internalNotes: currentRaw.internalNotes || '',
+      updatedBy: currentRaw.updatedBy || 'RevRecovery Team',
+      updatedAt: currentRaw.updatedAt || Date.now(),
+      createdAt: currentRaw.createdAt || Date.now(),
     };
 
     const updatedMetrics: ClientOperationalMetrics = {
@@ -1268,7 +1441,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const repliesFromLeads = rawLeads.filter(
       (l) => l.messageStatus === 'Replied' || l.isPositiveReply || Boolean(l.lastReplyDate)
     ).length;
-    const repliesReceived = Math.max(repliesFromActivities, repliesFromLeads);
+    const repliesFromRecords = Math.max(repliesFromActivities, repliesFromLeads);
 
     const leadsGenerated = rawLeads.length;
 
@@ -1276,7 +1449,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       ['Qualified', 'Interested', 'Meeting Booked', 'Meeting Completed', 'Proposal Sent', 'Won'].includes(l.stage)
     ).length;
 
-    const meetingsBookedFromList = rawMeetings.filter((m) => m.outcome === 'Scheduled' || m.outcome === 'Completed').length;
+    const meetingsBookedFromList = rawMeetings.length;
     const meetingsBookedFromLeads = rawLeads.filter((l) => l.meetingStatus === 'Booked' || l.meetingStatus === 'Completed' || l.stage === 'Meeting Booked' || l.stage === 'Meeting Completed').length;
     const meetingsBooked = Math.max(meetingsBookedFromList, meetingsBookedFromLeads);
 
@@ -1297,10 +1470,12 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       : outreachSent;
     const effectiveTotalReplies = opMetrics?.totalReplies !== undefined && opMetrics.totalReplies > 0
       ? opMetrics.totalReplies
-      : repliesReceived;
+      : repliesFromRecords;
+    const positiveRepliesFromActivities = rawActivities.filter((a) => a.type === 'positive_reply').length;
+    const positiveRepliesFromLeads = rawLeads.filter((l) => l.isPositiveReply).length;
     const effectivePositiveReplies = opMetrics?.positiveReplies !== undefined && opMetrics.positiveReplies > 0
       ? opMetrics.positiveReplies
-      : rawLeads.filter((l) => l.isPositiveReply).length;
+      : Math.max(positiveRepliesFromActivities, positiveRepliesFromLeads);
     const effectiveQualifiedProspects = opMetrics?.qualifiedProspects !== undefined && opMetrics.qualifiedProspects > 0
       ? opMetrics.qualifiedProspects
       : qualifiedProspects;
@@ -1366,6 +1541,90 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         }
       : undefined;
 
+    // Detailed outreach performance metrics
+    const connSentFromActivities = rawActivities.filter((a) => a.type === 'connection_request_sent' || a.type === 'connection_request_accepted').length;
+    const connSentFromLeads = rawLeads.filter((l) => l.connectionStatus === 'Sent' || l.connectionStatus === 'Accepted').length;
+    const connectionRequestsSent = opMetrics?.connectionRequestsSent !== undefined && opMetrics.connectionRequestsSent > 0
+      ? opMetrics.connectionRequestsSent
+      : Math.max(connSentFromActivities, connSentFromLeads);
+
+    const connAcceptedFromActivities = rawActivities.filter((a) => a.type === 'connection_request_accepted').length;
+    const connAcceptedFromLeads = rawLeads.filter((l) => l.connectionStatus === 'Accepted').length;
+    const connectionRequestsAccepted = opMetrics?.connectionRequestsAccepted !== undefined && opMetrics.connectionRequestsAccepted > 0
+      ? opMetrics.connectionRequestsAccepted
+      : Math.max(connAcceptedFromActivities, connAcceptedFromLeads);
+
+    const msgsSentFromActivities = rawActivities.filter((a) => a.type === 'message_sent').length;
+    const msgsSentFromLeads = rawLeads.filter((l) => l.messageStatus === 'Sent' || l.messageStatus === 'Replied' || l.messageStatus === 'Awaiting Reply' || l.messageStatus === 'Follow-up Needed').length;
+    const messagesSent = opMetrics?.messagesSent !== undefined && opMetrics.messagesSent > 0
+      ? opMetrics.messagesSent
+      : Math.max(msgsSentFromActivities, msgsSentFromLeads);
+
+    const repliesReceived = effectiveTotalReplies;
+    const positiveReplies = effectivePositiveReplies;
+
+    // Rates calculated safely against zero
+    const acceptanceRate = connectionRequestsSent > 0
+      ? Number(((connectionRequestsAccepted / connectionRequestsSent) * 100).toFixed(1))
+      : 0;
+    const replyRate = messagesSent > 0
+      ? Number(((repliesReceived / messagesSent) * 100).toFixed(1))
+      : 0;
+    const positiveReplyRate = repliesReceived > 0
+      ? Number(((positiveReplies / repliesReceived) * 100).toFixed(1))
+      : (messagesSent > 0 ? Number(((positiveReplies / messagesSent) * 100).toFixed(1)) : 0);
+
+    // Dedicated Meeting Management metrics
+    const totalMeetingsBooked = effectiveMeetingsBooked;
+    const todayStr = new Date().toISOString().split('T')[0];
+
+    const meetingsUpcoming = opMetrics?.meetingsUpcoming !== undefined && opMetrics.meetingsUpcoming > 0
+      ? opMetrics.meetingsUpcoming
+      : rawMeetings.filter((m) => {
+          const outcome = m.status || m.outcome;
+          return (outcome === 'Scheduled' || outcome === 'Rescheduled') && m.date >= todayStr;
+        }).length;
+
+    const meetingsCancelled = opMetrics?.meetingsCancelled !== undefined && opMetrics.meetingsCancelled > 0
+      ? opMetrics.meetingsCancelled
+      : rawMeetings.filter((m) => (m.outcome === 'Cancelled' || m.status === 'Cancelled' || m.outcome === 'No Show' || m.status === 'No Show')).length;
+
+    const meetingsRescheduled = opMetrics?.meetingsRescheduled !== undefined && opMetrics.meetingsRescheduled > 0
+      ? opMetrics.meetingsRescheduled
+      : rawMeetings.filter((m) => (m.outcome === 'Rescheduled' || m.status === 'Rescheduled' || (m.rescheduleHistory && m.rescheduleHistory.length > 0))).length;
+
+    const meetingsPending = opMetrics?.meetingsPending !== undefined && opMetrics.meetingsPending > 0
+      ? opMetrics.meetingsPending
+      : rawMeetings.filter((m) => (m.outcome === 'Scheduled' || m.status === 'Scheduled')).length;
+
+    // Dedicated Sales Pipeline & Deal Tracking metrics
+    // STRICT RULE: Cancelled meetings are NEVER counted as lost deals.
+    const wonDeals = rawLeads.filter((l) => l.stage === 'Won' || l.dealStatus === 'Won');
+    const lostDeals = rawLeads.filter((l) => l.stage === 'Lost' || l.stage === 'Disqualified' || l.dealStatus === 'Lost');
+    const inProgressDeals = rawLeads.filter((l) =>
+      l.dealStatus === 'In Progress' ||
+      (!['Won', 'Lost', 'Disqualified'].includes(l.stage) && l.dealStatus !== 'Won' && l.dealStatus !== 'Lost')
+    );
+
+    const dealsWon = opMetrics?.dealsClosed !== undefined && opMetrics.dealsClosed > 0
+      ? opMetrics.dealsClosed
+      : wonDeals.length;
+    const dealsLost = opMetrics?.dealsLost !== undefined && opMetrics.dealsLost > 0
+      ? opMetrics.dealsLost
+      : lostDeals.length;
+    const dealsInProgress = opMetrics?.dealsInProgress !== undefined && opMetrics.dealsInProgress > 0
+      ? opMetrics.dealsInProgress
+      : inProgressDeals.length;
+
+    const wonRevenueFromDeals = wonDeals.reduce((sum, l) => sum + (l.value || 0), 0);
+    const totalRevenueGenerated = opMetrics?.revenueGenerated !== undefined && opMetrics.revenueGenerated > 0
+      ? opMetrics.revenueGenerated
+      : (wonRevenueFromDeals || (dealsWon * (client?.monthlyValue || 0)));
+
+    const potentialDealValue = opMetrics?.potentialDealValue !== undefined && opMetrics.potentialDealValue > 0
+      ? opMetrics.potentialDealValue
+      : inProgressDeals.reduce((sum, l) => sum + (l.value || 0), 0);
+
     return {
       client,
       company,
@@ -1387,6 +1646,28 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         revenueGenerated: effectiveRevenueGenerated,
         targetAccounts: effectiveTargetAccounts,
         contactsReached: effectiveContactsReached,
+
+        // Outreach Performance Metrics
+        connectionRequestsSent,
+        connectionRequestsAccepted,
+        messagesSent,
+        acceptanceRate,
+        replyRate,
+        positiveReplyRate,
+
+        // Meeting Management Metrics
+        totalMeetingsBooked,
+        meetingsUpcoming,
+        meetingsCancelled,
+        meetingsRescheduled,
+        meetingsPending,
+
+        // Sales Pipeline & Deal Tracking Metrics
+        dealsWon,
+        dealsLost,
+        dealsInProgress,
+        totalRevenueGenerated,
+        potentialDealValue,
       },
       leads: isolatedLeads,
       meetings: isolatedMeetings,
@@ -1513,46 +1794,121 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
 
   // Meeting Actions
   addMeeting: async (data) => {
+    const statusVal = data.status || data.outcome || 'Scheduled';
     const newMeeting: Meeting = {
-      id: generateId(),
-      title: data.title || 'Untitled Meeting',
+      id: (data as any).id || generateId(),
+      title: data.title || (data.prospectName ? `Meeting with ${data.prospectName}` : 'Untitled Meeting'),
       type: data.type || 'Sales Discovery',
       date: data.date || new Date().toISOString().split('T')[0],
-      time: data.time || '14:00 EST',
+      time: data.time || '14:00',
       durationMinutes: data.durationMinutes || 30,
-      attendees: data.attendees || ['Sanskar Anand'],
+      attendees: data.attendees || (data.assignedTeamMember ? [data.assignedTeamMember] : ['Sanskar Anand']),
       relatedCompanyId: data.relatedCompanyId,
-      relatedClientId: data.relatedClientId,
+      relatedClientId: data.relatedClientId || (data as any).clientId,
       relatedProjectId: data.relatedProjectId,
       agenda: data.agenda || '',
       notes: data.notes || '',
       decisions: data.decisions || '',
       actionItems: data.actionItems || [],
-      outcome: data.outcome || 'Scheduled',
+      outcome: statusVal as MeetingOutcome,
+      status: statusVal as MeetingOutcome,
+      prospectName: data.prospectName || '',
+      companyName: data.companyName || '',
+      emailOrLinkedIn: data.emailOrLinkedIn || '',
+      timeZone: data.timeZone || 'EST',
+      meetingLink: data.meetingLink || '',
+      assignedTeamMember: data.assignedTeamMember || (data.attendees?.[0]) || 'Sanskar Anand',
+      rescheduleHistory: data.rescheduleHistory || [],
       followUpDate: data.followUpDate,
-      createdAt: Date.now(),
+      createdAt: (data as any).createdAt || Date.now(),
       updatedAt: Date.now(),
     };
 
     const updated = [newMeeting, ...get().meetings];
     set({ meetings: updated });
     await saveEntityToRevDB('meetings', newMeeting);
+
+    // Sync to shared cloud database if related to a client
+    const targetClientId = newMeeting.relatedClientId || (newMeeting as any).clientId;
+    if (typeof window !== 'undefined' && targetClientId) {
+      fetch('/api/client-portal/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'saveMeeting', meeting: newMeeting, clientId: targetClientId }),
+      }).catch(() => {});
+    }
+
     return newMeeting;
   },
 
-  updateMeeting: async (id, updates) => {
+  updateMeeting: async (id, updates: Partial<Meeting> & { rescheduleReason?: string }) => {
+    const existing = get().meetings.find((m) => m.id === id);
+    let updatedHistory = updates.rescheduleHistory || existing?.rescheduleHistory || [];
+
+    const newStatus = updates.status || updates.outcome;
+    const isRescheduling = newStatus === 'Rescheduled' ||
+      (updates.date && existing && updates.date !== existing.date) ||
+      (updates.time && existing && updates.time !== existing.time);
+
+    if (existing && isRescheduling) {
+      const historyItem = {
+        previousDate: existing.date,
+        previousTime: existing.time,
+        previousTimeZone: existing.timeZone,
+        rescheduledAt: Date.now(),
+        reason: updates.rescheduleReason || 'Rescheduled schedule update',
+      };
+      const alreadyLogged = updatedHistory.some(
+        (h) => h.previousDate === existing.date && h.previousTime === existing.time
+      );
+      if (!alreadyLogged) {
+        updatedHistory = [...updatedHistory, historyItem];
+      }
+    }
+
+    const resolvedStatus = (updates.status || updates.outcome || existing?.outcome || 'Scheduled') as MeetingOutcome;
+
     const updated = get().meetings.map((m) =>
-      m.id === id ? { ...m, ...updates, updatedAt: Date.now() } : m
+      m.id === id
+        ? {
+            ...m,
+            ...updates,
+            outcome: resolvedStatus,
+            status: resolvedStatus,
+            rescheduleHistory: updatedHistory,
+            updatedAt: Date.now(),
+          }
+        : m
     );
     set({ meetings: updated });
     const target = updated.find((m) => m.id === id);
-    if (target) await saveEntityToRevDB('meetings', target);
+    if (target) {
+      await saveEntityToRevDB('meetings', target);
+      const targetClientId = target.relatedClientId || (target as any).clientId;
+      if (typeof window !== 'undefined' && targetClientId) {
+        fetch('/api/client-portal/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'saveMeeting', meeting: target, clientId: targetClientId }),
+        }).catch(() => {});
+      }
+    }
   },
 
   deleteMeeting: async (id) => {
+    const existing = get().meetings.find((m) => m.id === id);
     const updated = get().meetings.filter((m) => m.id !== id);
     set({ meetings: updated });
     await deleteEntityFromRevDB('meetings', id);
+
+    const targetClientId = existing?.relatedClientId || (existing as any)?.clientId;
+    if (typeof window !== 'undefined' && targetClientId) {
+      fetch('/api/client-portal/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'deleteMeeting', id, clientId: targetClientId }),
+      }).catch(() => {});
+    }
   },
 
   convertActionItemToTask: async (meetingId, actionItemId) => {
@@ -1908,6 +2264,8 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       clientId: activityData.clientId,
       leadId: activityData.leadId,
       contactId: activityData.contactId,
+      prospectName: activityData.prospectName,
+      companyName: activityData.companyName,
       type: activityData.type,
       title: activityData.title,
       notes: activityData.notes || '',
@@ -1972,13 +2330,52 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       }
     }
 
+    const targetClientId = activityData.clientId || (activityData.leadId ? get().leads.find((l) => l.id === activityData.leadId)?.clientId : undefined);
+    if (typeof window !== 'undefined' && targetClientId) {
+      fetch('/api/client-portal/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'saveActivity', activity: newActivity, clientId: targetClientId }),
+      }).catch(() => {});
+    }
+
     return newActivity;
   },
 
+  updateActivity: async (id, updates) => {
+    const existing = get().activities.find((a) => a.id === id);
+    if (!existing) return undefined;
+    const updatedActivity: LeadActivity = { ...existing, ...updates };
+    const updatedList = get().activities.map((a) => (a.id === id ? updatedActivity : a));
+    set({ activities: updatedList });
+    await saveEntityToRevDB('activities', updatedActivity);
+
+    const targetClientId = updatedActivity.clientId || existing.clientId;
+    if (typeof window !== 'undefined' && targetClientId) {
+      fetch('/api/client-portal/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'saveActivity', activity: updatedActivity, clientId: targetClientId }),
+      }).catch(() => {});
+    }
+
+    return updatedActivity;
+  },
+
   deleteActivity: async (id) => {
+    const existing = get().activities.find((a) => a.id === id);
     const updated = get().activities.filter((a) => a.id !== id);
     set({ activities: updated });
     await deleteEntityFromRevDB('activities', id);
+
+    const targetClientId = existing?.clientId;
+    if (typeof window !== 'undefined' && targetClientId) {
+      fetch('/api/client-portal/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'deleteActivity', id, clientId: targetClientId }),
+      }).catch(() => {});
+    }
   },
 
   // Outreach Sources Actions
@@ -2115,6 +2512,365 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
 
   archiveCustomRecord: async (id) => {
     await get().updateCustomRecord(id, { archived: true });
+  },
+
+  // Email Outreach Analytics Implementations
+  addEmailOutreachRecord: async (data) => {
+    const pos = Number(data.positiveReplies ?? data.interestedProspects ?? 0);
+    const neg = Number(data.negativeReplies ?? data.notInterestedProspects ?? 0);
+    const inb = Number(data.interestedNotBooked ?? data.interestedMeetingsNotBooked ?? 0);
+
+    const newRecord: EmailOutreachStatsRecord = {
+      id: generateId(),
+      clientId: data.clientId,
+      companyId: data.companyId,
+      date: data.date || new Date().toISOString().split('T')[0],
+      campaign: data.campaign || data.campaignName || 'Email Outreach',
+      campaignName: data.campaign || data.campaignName || 'Email Outreach',
+      recordedBy: data.recordedBy || 'Growth Specialist',
+      notes: data.notes || '',
+      // 15 Email Outreach Metrics
+      totalProspectsContacted: Number(data.totalProspectsContacted || 0),
+      newProspectsContacted: Number(data.newProspectsContacted || 0),
+      totalEmailsSent: Number(data.totalEmailsSent || 0),
+      emailsDelivered: Number(data.emailsDelivered || 0),
+      emailsOpened: Number(data.emailsOpened || 0),
+      followUpEmailsSent: Number(data.followUpEmailsSent || 0),
+      emailsBounced: Number(data.emailsBounced || 0),
+      emailsUnsubscribed: Number(data.emailsUnsubscribed || 0),
+      totalRepliesReceived: Number(data.totalRepliesReceived || 0),
+      noResponse: Number(data.noResponse || 0),
+      positiveReplies: pos,
+      negativeReplies: neg,
+      interestedProspects: pos,
+      notInterestedProspects: neg,
+      neutralReplies: Number(data.neutralReplies || 0),
+      qualifiedProspects: Number(data.qualifiedProspects || 0),
+      prospectsAwaitingFollowUp: Number(data.prospectsAwaitingFollowUp || 0),
+      // 8 Meeting Conversion Metrics
+      meetingsBooked: Number(data.meetingsBooked || 0),
+      interestedNotBooked: inb,
+      interestedMeetingsNotBooked: inb,
+      meetingsAwaitingConfirmation: Number(data.meetingsAwaitingConfirmation || 0),
+      upcomingMeetings: Number(data.upcomingMeetings || 0),
+      meetingsCompleted: Number(data.meetingsCompleted || 0),
+      meetingsCancelled: Number(data.meetingsCancelled || 0),
+      meetingsRescheduled: Number(data.meetingsRescheduled || 0),
+      meetingNoShows: Number(data.meetingNoShows || 0),
+      // 5 Sales Conversion Metrics
+      dealsInProgress: Number(data.dealsInProgress || 0),
+      dealsClosedWon: Number(data.dealsClosedWon || 0),
+      dealsLost: Number(data.dealsLost || 0),
+      revenueGenerated: Number(data.revenueGenerated || 0),
+      potentialRevenue: Number(data.potentialRevenue || 0),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    const updated = [newRecord, ...get().emailOutreachRecords];
+    set({ emailOutreachRecords: updated });
+    await saveEntityToRevDB('emailOutreachRecords', newRecord);
+
+    if (typeof window !== 'undefined' && typeof window.document !== 'undefined') {
+      try {
+        await fetch('/api/client-portal/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'saveEmailRecord',
+            emailRecord: newRecord,
+            clientId: newRecord.clientId,
+          }),
+        });
+      } catch (err) {
+        console.warn('Notice syncing email outreach record to cloud:', err);
+      }
+    }
+
+    return newRecord;
+  },
+
+  updateEmailOutreachRecord: async (id, updates) => {
+    let targetRecord: EmailOutreachStatsRecord | undefined;
+    const updated = get().emailOutreachRecords.map((r): EmailOutreachStatsRecord => {
+      if (r.id === id) {
+        const positiveVal = updates.positiveReplies !== undefined
+          ? Number(updates.positiveReplies)
+          : updates.interestedProspects !== undefined
+          ? Number(updates.interestedProspects)
+          : r.positiveReplies;
+
+        const negativeVal = updates.negativeReplies !== undefined
+          ? Number(updates.negativeReplies)
+          : updates.notInterestedProspects !== undefined
+          ? Number(updates.notInterestedProspects)
+          : r.negativeReplies;
+
+        const interestedNotBookedVal = updates.interestedNotBooked !== undefined
+          ? Number(updates.interestedNotBooked)
+          : updates.interestedMeetingsNotBooked !== undefined
+          ? Number(updates.interestedMeetingsNotBooked)
+          : (r.interestedNotBooked || 0);
+
+        targetRecord = {
+          ...r,
+          ...updates,
+          campaign: updates.campaign || updates.campaignName || r.campaign,
+          campaignName: updates.campaign || updates.campaignName || r.campaignName,
+          totalProspectsContacted: updates.totalProspectsContacted !== undefined ? Number(updates.totalProspectsContacted) : r.totalProspectsContacted,
+          newProspectsContacted: updates.newProspectsContacted !== undefined ? Number(updates.newProspectsContacted) : r.newProspectsContacted,
+          totalEmailsSent: updates.totalEmailsSent !== undefined ? Number(updates.totalEmailsSent) : r.totalEmailsSent,
+          emailsDelivered: updates.emailsDelivered !== undefined ? Number(updates.emailsDelivered) : r.emailsDelivered,
+          emailsOpened: updates.emailsOpened !== undefined ? Number(updates.emailsOpened) : r.emailsOpened,
+          followUpEmailsSent: updates.followUpEmailsSent !== undefined ? Number(updates.followUpEmailsSent) : r.followUpEmailsSent,
+          emailsBounced: updates.emailsBounced !== undefined ? Number(updates.emailsBounced) : r.emailsBounced,
+          emailsUnsubscribed: updates.emailsUnsubscribed !== undefined ? Number(updates.emailsUnsubscribed) : r.emailsUnsubscribed,
+          totalRepliesReceived: updates.totalRepliesReceived !== undefined ? Number(updates.totalRepliesReceived) : r.totalRepliesReceived,
+          noResponse: updates.noResponse !== undefined ? Number(updates.noResponse) : r.noResponse,
+          positiveReplies: positiveVal,
+          negativeReplies: negativeVal,
+          interestedProspects: positiveVal,
+          notInterestedProspects: negativeVal,
+          neutralReplies: updates.neutralReplies !== undefined ? Number(updates.neutralReplies) : r.neutralReplies,
+          qualifiedProspects: updates.qualifiedProspects !== undefined ? Number(updates.qualifiedProspects) : r.qualifiedProspects,
+          prospectsAwaitingFollowUp: updates.prospectsAwaitingFollowUp !== undefined ? Number(updates.prospectsAwaitingFollowUp) : r.prospectsAwaitingFollowUp,
+          meetingsBooked: updates.meetingsBooked !== undefined ? Number(updates.meetingsBooked) : (r.meetingsBooked || 0),
+          interestedNotBooked: interestedNotBookedVal,
+          interestedMeetingsNotBooked: interestedNotBookedVal,
+          meetingsAwaitingConfirmation: updates.meetingsAwaitingConfirmation !== undefined ? Number(updates.meetingsAwaitingConfirmation) : (r.meetingsAwaitingConfirmation || 0),
+          upcomingMeetings: updates.upcomingMeetings !== undefined ? Number(updates.upcomingMeetings) : (r.upcomingMeetings || 0),
+          meetingsCompleted: updates.meetingsCompleted !== undefined ? Number(updates.meetingsCompleted) : (r.meetingsCompleted || 0),
+          meetingsCancelled: updates.meetingsCancelled !== undefined ? Number(updates.meetingsCancelled) : (r.meetingsCancelled || 0),
+          meetingsRescheduled: updates.meetingsRescheduled !== undefined ? Number(updates.meetingsRescheduled) : (r.meetingsRescheduled || 0),
+          meetingNoShows: updates.meetingNoShows !== undefined ? Number(updates.meetingNoShows) : (r.meetingNoShows || 0),
+          dealsInProgress: updates.dealsInProgress !== undefined ? Number(updates.dealsInProgress) : (r.dealsInProgress || 0),
+          dealsClosedWon: updates.dealsClosedWon !== undefined ? Number(updates.dealsClosedWon) : (r.dealsClosedWon || 0),
+          dealsLost: updates.dealsLost !== undefined ? Number(updates.dealsLost) : (r.dealsLost || 0),
+          revenueGenerated: updates.revenueGenerated !== undefined ? Number(updates.revenueGenerated) : (r.revenueGenerated || 0),
+          potentialRevenue: updates.potentialRevenue !== undefined ? Number(updates.potentialRevenue) : (r.potentialRevenue || 0),
+          updatedAt: Date.now(),
+        };
+        return targetRecord;
+      }
+      return r;
+    });
+
+    set({ emailOutreachRecords: updated });
+    if (targetRecord) {
+      await saveEntityToRevDB('emailOutreachRecords', targetRecord);
+      if (typeof window !== 'undefined' && typeof window.document !== 'undefined') {
+        try {
+          await fetch('/api/client-portal/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'saveEmailRecord',
+              emailRecord: targetRecord,
+              clientId: targetRecord.clientId,
+            }),
+          });
+        } catch (err) {
+          console.warn('Notice syncing email outreach update to cloud:', err);
+        }
+      }
+    }
+
+    return targetRecord;
+  },
+
+  deleteEmailOutreachRecord: async (id) => {
+    const target = get().emailOutreachRecords.find((r) => r.id === id);
+    const updated = get().emailOutreachRecords.filter((r) => r.id !== id);
+    set({ emailOutreachRecords: updated });
+    await deleteEntityFromRevDB('emailOutreachRecords', id);
+
+    if (typeof window !== 'undefined' && typeof window.document !== 'undefined') {
+      try {
+        await fetch('/api/client-portal/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'deleteEmailRecord',
+            recordId: id,
+            clientId: target?.clientId,
+          }),
+        });
+      } catch (err) {
+        console.warn('Notice syncing email outreach deletion to cloud:', err);
+      }
+    }
+  },
+
+  getEmailOutreachSummary: (clientId, dateFilter = 'all', customRange) => {
+    const effectiveClientId = clientId || get().portalClientId;
+    const now = new Date();
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    
+    const y = new Date();
+    y.setDate(y.getDate() - 1);
+    const yesterdayStr = `${y.getFullYear()}-${String(y.getMonth() + 1).padStart(2, '0')}-${String(y.getDate()).padStart(2, '0')}`;
+
+    const weekAgoMs = Date.now() - 7 * 86400000;
+    const monthAgoMs = Date.now() - 30 * 86400000;
+
+    const filteredRecords = get().emailOutreachRecords.filter((r) => {
+      if (effectiveClientId && r.clientId !== effectiveClientId) return false;
+
+      const recDate = r.date ? (r.date.includes('T') ? r.date.split('T')[0] : r.date) : '';
+      const recTime = r.date ? new Date(r.date).getTime() : r.createdAt;
+
+      if (dateFilter === 'today') {
+        return recDate === todayStr;
+      }
+      if (dateFilter === 'yesterday') {
+        return recDate === yesterdayStr;
+      }
+      if (dateFilter === 'week') {
+        return recTime >= weekAgoMs;
+      }
+      if (dateFilter === 'month') {
+        return recTime >= monthAgoMs;
+      }
+      if (dateFilter === 'custom' && customRange?.start && customRange?.end) {
+        return recDate >= customRange.start && recDate <= customRange.end;
+      }
+      return true;
+    });
+
+    const summary: EmailOutreachMetricsSummary = filteredRecords.reduce(
+      (acc, r) => {
+        // 15 Email Metrics
+        acc.totalProspectsContacted += Number(r.totalProspectsContacted || 0);
+        acc.newProspectsContacted += Number(r.newProspectsContacted || 0);
+        acc.totalEmailsSent += Number(r.totalEmailsSent || 0);
+        acc.emailsDelivered += Number(r.emailsDelivered || 0);
+        acc.emailsOpened += Number(r.emailsOpened || 0);
+        acc.followUpEmailsSent += Number(r.followUpEmailsSent || 0);
+        acc.emailsBounced += Number(r.emailsBounced || 0);
+        acc.emailsUnsubscribed += Number(r.emailsUnsubscribed || 0);
+        acc.totalRepliesReceived += Number(r.totalRepliesReceived || 0);
+        acc.noResponse += Number(r.noResponse || 0);
+        const pos = Number(r.positiveReplies ?? r.interestedProspects ?? 0);
+        const neg = Number(r.negativeReplies ?? r.notInterestedProspects ?? 0);
+        acc.positiveReplies += pos;
+        acc.negativeReplies += neg;
+        acc.interestedProspects = (acc.interestedProspects || 0) + pos;
+        acc.notInterestedProspects = (acc.notInterestedProspects || 0) + neg;
+        acc.neutralReplies += Number(r.neutralReplies || 0);
+        acc.qualifiedProspects += Number(r.qualifiedProspects || 0);
+        acc.prospectsAwaitingFollowUp += Number(r.prospectsAwaitingFollowUp || 0);
+
+        // 8 Meeting Conversion Metrics
+        acc.meetingsBooked += Number(r.meetingsBooked || 0);
+        const inb = Number(r.interestedNotBooked ?? r.interestedMeetingsNotBooked ?? 0);
+        acc.interestedNotBooked += inb;
+        acc.interestedMeetingsNotBooked = (acc.interestedMeetingsNotBooked || 0) + inb;
+        acc.meetingsAwaitingConfirmation += Number(r.meetingsAwaitingConfirmation || 0);
+        acc.upcomingMeetings += Number(r.upcomingMeetings || 0);
+        acc.meetingsCompleted += Number(r.meetingsCompleted || 0);
+        acc.meetingsCancelled += Number(r.meetingsCancelled || 0);
+        acc.meetingsRescheduled += Number(r.meetingsRescheduled || 0);
+        acc.meetingNoShows += Number(r.meetingNoShows || 0);
+
+        // 5 Sales Conversion Metrics
+        acc.dealsInProgress += Number(r.dealsInProgress || 0);
+        acc.dealsClosedWon += Number(r.dealsClosedWon || 0);
+        acc.dealsLost += Number(r.dealsLost || 0);
+        acc.revenueGenerated += Number(r.revenueGenerated || 0);
+        acc.potentialRevenue += Number(r.potentialRevenue || 0);
+
+        return acc;
+      },
+      {
+        totalProspectsContacted: 0,
+        newProspectsContacted: 0,
+        totalEmailsSent: 0,
+        emailsDelivered: 0,
+        emailsOpened: 0,
+        followUpEmailsSent: 0,
+        emailsBounced: 0,
+        emailsUnsubscribed: 0,
+        totalRepliesReceived: 0,
+        noResponse: 0,
+        positiveReplies: 0,
+        negativeReplies: 0,
+        interestedProspects: 0,
+        notInterestedProspects: 0,
+        neutralReplies: 0,
+        qualifiedProspects: 0,
+        prospectsAwaitingFollowUp: 0,
+        meetingsBooked: 0,
+        interestedNotBooked: 0,
+        interestedMeetingsNotBooked: 0,
+        meetingsAwaitingConfirmation: 0,
+        upcomingMeetings: 0,
+        meetingsCompleted: 0,
+        meetingsCancelled: 0,
+        meetingsRescheduled: 0,
+        meetingNoShows: 0,
+        dealsInProgress: 0,
+        dealsClosedWon: 0,
+        dealsLost: 0,
+        revenueGenerated: 0,
+        potentialRevenue: 0,
+        emailDeliveryRate: 0,
+        emailOpenRate: 0,
+        replyRate: 0,
+        positiveReplyRate: 0,
+        bounceRate: 0,
+        meetingBookingRate: 0,
+        meetingCompletionRate: 0,
+        dealClosingRate: 0,
+      }
+    );
+
+    // Automatic Performance Rates (Zero-Division Safe)
+    const emailDeliveryRate = summary.totalEmailsSent > 0
+      ? Number(((summary.emailsDelivered / summary.totalEmailsSent) * 100).toFixed(1))
+      : 0;
+
+    const emailOpenRate = summary.emailsDelivered > 0
+      ? Number(((summary.emailsOpened / summary.emailsDelivered) * 100).toFixed(1))
+      : 0;
+
+    const replyRate = summary.emailsDelivered > 0
+      ? Number(((summary.totalRepliesReceived / summary.emailsDelivered) * 100).toFixed(1))
+      : (summary.totalEmailsSent > 0 ? Number(((summary.totalRepliesReceived / summary.totalEmailsSent) * 100).toFixed(1)) : 0);
+
+    const positiveReplyRate = summary.totalRepliesReceived > 0
+      ? Number(((summary.positiveReplies / summary.totalRepliesReceived) * 100).toFixed(1))
+      : 0;
+
+    const bounceRate = summary.totalEmailsSent > 0
+      ? Number(((summary.emailsBounced / summary.totalEmailsSent) * 100).toFixed(1))
+      : 0;
+
+    const meetingBookingRate = summary.totalProspectsContacted > 0
+      ? Number(((summary.meetingsBooked / summary.totalProspectsContacted) * 100).toFixed(1))
+      : (summary.positiveReplies > 0 ? Number(((summary.meetingsBooked / summary.positiveReplies) * 100).toFixed(1)) : 0);
+
+    const meetingCompletionRate = summary.meetingsBooked > 0
+      ? Number(((summary.meetingsCompleted / summary.meetingsBooked) * 100).toFixed(1))
+      : 0;
+
+    const totalClosedOrLost = summary.dealsClosedWon + summary.dealsLost;
+    const dealClosingRate = totalClosedOrLost > 0
+      ? Number(((summary.dealsClosedWon / totalClosedOrLost) * 100).toFixed(1))
+      : (summary.dealsInProgress + summary.dealsClosedWon > 0
+          ? Number(((summary.dealsClosedWon / (summary.dealsInProgress + summary.dealsClosedWon)) * 100).toFixed(1))
+          : 0);
+
+    return {
+      ...summary,
+      emailDeliveryRate,
+      emailOpenRate,
+      replyRate,
+      positiveReplyRate,
+      bounceRate,
+      meetingBookingRate,
+      meetingCompletionRate,
+      dealClosingRate,
+    };
   },
 
   exportLeadsToCSV: () => {

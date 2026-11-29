@@ -32,6 +32,12 @@ import {
   Zap,
 } from 'lucide-react';
 import { computeKpiMetric, KpiMetricResult } from '@/lib/clientPortalKpi';
+import { OutreachPerformanceCard } from './OutreachPerformanceCard';
+import { MeetingManagementDashboard } from './MeetingManagementDashboard';
+import { SalesPipelineDashboard } from './SalesPipelineDashboard';
+import { EmailOutreachAnalytics } from './EmailOutreachAnalytics';
+import { CombinedOutreachOverview } from './CombinedOutreachOverview';
+import { Meeting, LeadDeal, LeadActivity } from '@/types/revrecovery';
 
 export { computeKpiMetric };
 export type { KpiMetricResult };
@@ -51,12 +57,26 @@ export const ClientPortalView: React.FC = () => {
     getClientPortalData,
     setActiveModule,
     fetchClientPortalDataFromCloud,
+    teamMembers,
+    addMeeting,
+    updateMeeting,
+    deleteMeeting,
+    addLead,
+    updateLead,
+    deleteLead,
+    logActivity,
+    updateActivity,
+    deleteActivity,
+    updateClientPortalSettings,
+    getEmailOutreachSummary,
   } = useRevRecoveryStore();
 
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<'overview' | 'campaigns' | 'meetings' | 'projects' | 'documents'>('overview');
+  const [outreachChannelView, setOutreachChannelView] = useState<'combined' | 'linkedin' | 'email'>('combined');
+  const [campaignsSubView, setCampaignsSubView] = useState<'pipeline' | 'prospects'>('pipeline');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedLeadStage, setSelectedLeadStage] = useState<string>('all');
 
@@ -148,6 +168,70 @@ export const ClientPortalView: React.FC = () => {
       return matchesSearch && matchesStage;
     });
   }, [leads, searchQuery, selectedLeadStage]);
+
+  const canEdit = !portalClientUser || portalClientUser.role === 'client_admin';
+
+  const handleUpdateTargets = async (newTargets: Record<string, number>) => {
+    if (!activeClientId) return;
+    const currentTargets = settings?.kpiTargets || {};
+    await updateClientPortalSettings(activeClientId, {
+      kpiTargets: {
+        ...currentTargets,
+        ...newTargets,
+      },
+    });
+  };
+
+  const handleAddMeeting = async (meetingData: Partial<Meeting>) => {
+    if (!activeClientId) return;
+    await addMeeting({
+      ...meetingData,
+      relatedClientId: activeClientId,
+      relatedCompanyId: company?.id,
+    });
+  };
+
+  const handleUpdateMeeting = async (id: string, updates: Partial<Meeting>) => {
+    await updateMeeting(id, updates);
+  };
+
+  const handleDeleteMeeting = async (id: string) => {
+    await deleteMeeting(id);
+  };
+
+  const handleAddDeal = async (dealData: Partial<LeadDeal>) => {
+    if (!activeClientId) return;
+    await addLead({
+      ...dealData,
+      clientId: activeClientId,
+      companyId: company?.id,
+    });
+  };
+
+  const handleUpdateDeal = async (id: string, updates: Partial<LeadDeal>) => {
+    await updateLead(id, updates);
+  };
+
+  const handleDeleteDeal = async (id: string) => {
+    await deleteLead(id);
+  };
+
+  const handleLogActivity = async (data: Omit<LeadActivity, 'id' | 'createdAt'>) => {
+    if (!activeClientId) return;
+    await logActivity({
+      ...data,
+      clientId: activeClientId,
+      companyId: company?.id || `comp-${activeClientId}`,
+    });
+  };
+
+  const handleUpdateActivity = async (id: string, updates: Partial<LeadActivity>) => {
+    await updateActivity(id, updates);
+  };
+
+  const handleDeleteActivity = async (id: string) => {
+    await deleteActivity(id);
+  };
 
   const handleExitPreview = () => {
     setIsClientPortalMode(false);
@@ -433,6 +517,87 @@ export const ClientPortalView: React.FC = () => {
                   <p className="text-muted-foreground leading-relaxed whitespace-pre-wrap">{settings.sharedNotes}</p>
                 </div>
               </div>
+            )}
+
+            {/* Outreach Performance Channel Switcher */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-2.5 bg-slate-900/90 border border-slate-800 rounded-xl">
+              <div className="flex items-center space-x-2 px-2">
+                <Layers className="w-4 h-4 text-sky-400" />
+                <span className="text-xs font-semibold text-slate-300">Outreach Channel:</span>
+              </div>
+              <div className="inline-flex rounded-lg bg-slate-950 p-1 border border-slate-800 text-xs">
+                <button
+                  onClick={() => setOutreachChannelView('combined')}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-all ${
+                    outreachChannelView === 'combined'
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Combined Overview
+                </button>
+                <button
+                  onClick={() => setOutreachChannelView('linkedin')}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-all ${
+                    outreachChannelView === 'linkedin'
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  LinkedIn Outreach
+                </button>
+                <button
+                  onClick={() => setOutreachChannelView('email')}
+                  className={`px-3 py-1.5 rounded-md font-medium transition-all ${
+                    outreachChannelView === 'email'
+                      ? 'bg-sky-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Email Outreach Analytics
+                </button>
+              </div>
+            </div>
+
+            {/* Combined Omni-Channel Overview */}
+            {outreachChannelView === 'combined' && (
+              <CombinedOutreachOverview
+                clientId={activeClientId}
+                clientName={company.name}
+                linkedInMetrics={metrics}
+                emailSummary={getEmailOutreachSummary(activeClientId, portalDateFilter as any)}
+                onNavigateToLinkedIn={() => setOutreachChannelView('linkedin')}
+                onNavigateToEmail={() => setOutreachChannelView('email')}
+              />
+            )}
+
+            {/* LinkedIn Outreach Performance Metrics & Funnel */}
+            {outreachChannelView === 'linkedin' && (
+              <OutreachPerformanceCard
+                metrics={metrics}
+                targets={kpiTargets}
+                canEdit={canEdit}
+                onUpdateTargets={handleUpdateTargets}
+                activities={activities}
+                teamMembers={teamMembers}
+                leads={leads}
+                clientId={activeClientId}
+                defaultCompanyName={company.name}
+                onLogActivity={handleLogActivity}
+                onUpdateActivity={handleUpdateActivity}
+                onDeleteActivity={handleDeleteActivity}
+                title="LinkedIn Outreach Performance & Conversion Funnel"
+                subtitle={`Real-time LinkedIn outbound performance metrics, response rates, and KPI delivery for ${company.name}`}
+              />
+            )}
+
+            {/* Dedicated Email Outreach Analytics */}
+            {outreachChannelView === 'email' && (
+              <EmailOutreachAnalytics
+                clientId={activeClientId}
+                clientName={company.name}
+                canEdit={canEdit}
+              />
             )}
 
             {/* Configurable Real Metric Cards (Filtered by Client Permissions) */}
@@ -760,104 +925,142 @@ export const ClientPortalView: React.FC = () => {
         {/* ========================================================= */}
         {activeTab === 'campaigns' && (
           <div className="space-y-4">
-            {/* Filter & Search Bar */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl border border-border bg-card">
-              <div className="relative flex-1 max-w-md">
-                <Search className="w-4 h-4 absolute left-3 top-2.5 text-muted-foreground" />
-                <input
-                  type="text"
-                  placeholder="Search prospects or campaign names..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full pl-9 pr-3 py-1.5 text-xs bg-muted/40 border border-border rounded-xl focus:outline-hidden focus:ring-1 focus:ring-accent"
-                />
-              </div>
-
-              <div className="flex items-center gap-2">
-                <Filter className="w-3.5 h-3.5 text-muted-foreground" />
-                <select
-                  value={selectedLeadStage}
-                  onChange={(e) => setSelectedLeadStage(e.target.value)}
-                  className="px-2.5 py-1.5 text-xs bg-muted/40 border border-border rounded-xl text-foreground font-medium"
-                >
-                  <option value="all">All Pipeline Stages</option>
-                  <option value="New">New</option>
-                  <option value="Contacted">Contacted</option>
-                  <option value="Replied">Replied</option>
-                  <option value="Interested">Interested</option>
-                  <option value="Qualified">Qualified</option>
-                  <option value="Meeting Booked">Meeting Booked</option>
-                  <option value="Won">Converted (Won)</option>
-                </select>
-              </div>
+            {/* Sub-view switcher: Sales Pipeline vs Prospect Table */}
+            <div className="flex items-center gap-2 border-b border-border pb-3">
+              <button
+                onClick={() => setCampaignsSubView('pipeline')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+                  campaignsSubView === 'pipeline'
+                    ? 'bg-accent text-accent-foreground shadow-xs'
+                    : 'bg-muted/40 text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Sales Pipeline & Deals ({leads.length})
+              </button>
+              <button
+                onClick={() => setCampaignsSubView('prospects')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+                  campaignsSubView === 'prospects'
+                    ? 'bg-accent text-accent-foreground shadow-xs'
+                    : 'bg-muted/40 text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                Prospect Directory & Activity Log ({filteredLeads.length})
+              </button>
             </div>
 
-            {/* Leads Table */}
-            {filteredLeads.length === 0 ? (
-              <div className="p-12 text-center rounded-2xl border border-dashed border-border bg-card text-muted-foreground text-xs space-y-2">
-                <Target className="w-8 h-8 mx-auto text-muted-foreground/60" />
-                <h4 className="font-bold text-foreground text-sm">No Prospect Leads Found</h4>
-                <p className="max-w-md mx-auto text-muted-foreground">
-                  {leads.length === 0
-                    ? `No outbound leads have been associated with ${company.name} for this filter period yet. When the research team uploads and contacts prospects, they will appear in this pipeline view.`
-                    : 'No leads match the selected search filters.'}
-                </p>
-              </div>
+            {campaignsSubView === 'pipeline' ? (
+              <SalesPipelineDashboard
+                deals={leads}
+                clientId={activeClientId}
+                canEdit={canEdit}
+                teamMembers={teamMembers}
+                onAddDeal={handleAddDeal}
+                onUpdateDeal={handleUpdateDeal}
+                onDeleteDeal={handleDeleteDeal}
+              />
             ) : (
-              <div className="border border-border rounded-2xl overflow-hidden bg-card shadow-xs">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-muted/40 border-b border-border text-muted-foreground text-[11px] uppercase tracking-wider font-semibold">
-                      <tr>
-                        <th className="py-3 px-4">Opportunity / Prospect</th>
-                        <th className="py-3 px-4">Stage</th>
-                        <th className="py-3 px-4">Channel</th>
-                        <th className="py-3 px-4">Campaign</th>
-                        <th className="py-3 px-4">Outreach Status</th>
-                        <th className="py-3 px-4 text-right">Meeting</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border font-medium">
-                      {filteredLeads.map((lead) => (
-                        <tr key={lead.id} className="hover:bg-muted/20 transition-colors">
-                          <td className="py-3 px-4">
-                            <span className="font-semibold text-foreground block">{lead.title}</span>
-                            <span className="text-[11px] text-muted-foreground font-mono">ID: {lead.id.slice(0, 8)}</span>
-                          </td>
-                          <td className="py-3 px-4">
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                                lead.stage === 'Won'
-                                  ? 'bg-emerald-500/15 text-emerald-500'
-                                  : lead.stage === 'Meeting Booked' || lead.stage === 'Interested'
-                                  ? 'bg-sky-500/15 text-sky-500'
-                                  : 'bg-muted text-muted-foreground'
-                              }`}
-                            >
-                              {lead.stage}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-muted-foreground">{lead.outreachChannel || 'Email'}</td>
-                          <td className="py-3 px-4 text-muted-foreground">{lead.campaignName || 'General Outreach'}</td>
-                          <td className="py-3 px-4">
-                            <span className="text-[11px] text-foreground font-medium">
-                              {lead.messageStatus || lead.connectionStatus || 'Initiated'}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-right">
-                            {lead.meetingStatus && lead.meetingStatus !== 'None' ? (
-                              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-pink-500/15 text-pink-500">
-                                {lead.meetingStatus}
-                              </span>
-                            ) : (
-                              <span className="text-muted-foreground text-[11px]">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+              <div className="space-y-4">
+                {/* Filter & Search Bar */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl border border-border bg-card">
+                  <div className="relative flex-1 max-w-md">
+                    <Search className="w-4 h-4 absolute left-3 top-2.5 text-muted-foreground" />
+                    <input
+                      type="text"
+                      placeholder="Search prospects or campaign names..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      className="w-full pl-9 pr-3 py-1.5 text-xs bg-muted/40 border border-border rounded-xl focus:outline-hidden focus:ring-1 focus:ring-accent"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <Filter className="w-3.5 h-3.5 text-muted-foreground" />
+                    <select
+                      value={selectedLeadStage}
+                      onChange={(e) => setSelectedLeadStage(e.target.value)}
+                      className="px-2.5 py-1.5 text-xs bg-muted/40 border border-border rounded-xl text-foreground font-medium"
+                    >
+                      <option value="all">All Pipeline Stages</option>
+                      <option value="New">New</option>
+                      <option value="Contacted">Contacted</option>
+                      <option value="Replied">Replied</option>
+                      <option value="Interested">Interested</option>
+                      <option value="Qualified">Qualified</option>
+                      <option value="Meeting Booked">Meeting Booked</option>
+                      <option value="Won">Converted (Won)</option>
+                    </select>
+                  </div>
                 </div>
+
+                {/* Leads Table */}
+                {filteredLeads.length === 0 ? (
+                  <div className="p-12 text-center rounded-2xl border border-dashed border-border bg-card text-muted-foreground text-xs space-y-2">
+                    <Target className="w-8 h-8 mx-auto text-muted-foreground/60" />
+                    <h4 className="font-bold text-foreground text-sm">No Prospect Leads Found</h4>
+                    <p className="max-w-md mx-auto text-muted-foreground">
+                      {leads.length === 0
+                        ? `No outbound leads have been associated with ${company.name} for this filter period yet. When the research team uploads and contacts prospects, they will appear in this pipeline view.`
+                        : 'No leads match the selected search filters.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="border border-border rounded-2xl overflow-hidden bg-card shadow-xs">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-muted/40 border-b border-border text-muted-foreground text-[11px] uppercase tracking-wider font-semibold">
+                          <tr>
+                            <th className="py-3 px-4">Opportunity / Prospect</th>
+                            <th className="py-3 px-4">Stage</th>
+                            <th className="py-3 px-4">Channel</th>
+                            <th className="py-3 px-4">Campaign</th>
+                            <th className="py-3 px-4">Outreach Status</th>
+                            <th className="py-3 px-4 text-right">Meeting</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y border-border font-medium">
+                          {filteredLeads.map((lead) => (
+                            <tr key={lead.id} className="hover:bg-muted/20 transition-colors">
+                              <td className="py-3 px-4">
+                                <span className="font-semibold text-foreground block">{lead.title}</span>
+                                <span className="text-[11px] text-muted-foreground font-mono">ID: {lead.id.slice(0, 8)}</span>
+                              </td>
+                              <td className="py-3 px-4">
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                                    lead.stage === 'Won'
+                                      ? 'bg-emerald-500/15 text-emerald-500'
+                                      : lead.stage === 'Meeting Booked' || lead.stage === 'Interested'
+                                      ? 'bg-sky-500/15 text-sky-500'
+                                      : 'bg-muted text-muted-foreground'
+                                  }`}
+                                >
+                                  {lead.stage}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 text-muted-foreground">{lead.outreachChannel || 'Email'}</td>
+                              <td className="py-3 px-4 text-muted-foreground">{lead.campaignName || 'General Outreach'}</td>
+                              <td className="py-3 px-4">
+                                <span className="text-[11px] text-foreground font-medium">
+                                  {lead.messageStatus || lead.connectionStatus || 'Initiated'}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 text-right">
+                                {lead.meetingStatus && lead.meetingStatus !== 'None' ? (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-pink-500/15 text-pink-500">
+                                    {lead.meetingStatus}
+                                  </span>
+                                ) : (
+                                  <span className="text-muted-foreground text-[11px]">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -867,79 +1070,15 @@ export const ClientPortalView: React.FC = () => {
         {/* TAB 3: MEETINGS SCHEDULE */}
         {/* ========================================================= */}
         {activeTab === 'meetings' && (
-          <div className="space-y-4">
-            <div className="p-4 rounded-2xl border border-border bg-card flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-bold text-foreground">Discovery Calls & Sales Meetings</h3>
-                <p className="text-xs text-muted-foreground">
-                  Confirmed prospect meetings delivered by your RevRecovery acquisition team
-                </p>
-              </div>
-              <span className="px-3 py-1 rounded-full text-xs font-bold font-mono bg-pink-500/15 text-pink-500">
-                {meetings.length} Total Bookings
-              </span>
-            </div>
-
-            {meetings.length === 0 ? (
-              <div className="p-12 text-center rounded-2xl border border-dashed border-border bg-card text-muted-foreground text-xs space-y-2">
-                <Calendar className="w-8 h-8 mx-auto text-muted-foreground/60" />
-                <h4 className="font-bold text-foreground text-sm">No Meetings Scheduled Yet</h4>
-                <p className="max-w-md mx-auto text-muted-foreground">
-                  Discovery calls booked with verified decision makers will be cataloged here with calendar links, agenda, and outcomes.
-                </p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {meetings.map((m) => (
-                  <div key={m.id} className="p-4 rounded-2xl border border-border bg-card shadow-xs space-y-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <h4 className="text-sm font-bold text-foreground">{m.title}</h4>
-                        <div className="text-xs text-muted-foreground flex items-center gap-2 mt-0.5">
-                          <Calendar className="w-3.5 h-3.5 text-accent" />
-                          <span>{m.date} at {m.time}</span>
-                          <span>•</span>
-                          <span>{m.durationMinutes} min</span>
-                        </div>
-                      </div>
-                      <span
-                        className={`px-2.5 py-1 rounded-full text-[10px] font-semibold font-mono ${
-                          m.outcome === 'Completed'
-                            ? 'bg-emerald-500/15 text-emerald-500'
-                            : m.outcome === 'Scheduled'
-                            ? 'bg-sky-500/15 text-sky-500'
-                            : 'bg-muted text-muted-foreground'
-                        }`}
-                      >
-                        {m.outcome}
-                      </span>
-                    </div>
-
-                    {m.agenda && (
-                      <div className="text-xs bg-muted/20 p-2.5 rounded-xl border border-border">
-                        <span className="text-[11px] font-semibold text-muted-foreground block mb-0.5">Discussion Agenda:</span>
-                        <p className="text-foreground">{m.agenda}</p>
-                      </div>
-                    )}
-
-                    {m.actionItems && m.actionItems.length > 0 && (
-                      <div className="space-y-1">
-                        <span className="text-[11px] font-semibold text-muted-foreground">Agreed Action Items:</span>
-                        <div className="space-y-1">
-                          {m.actionItems.map((ai) => (
-                            <div key={ai.id} className="flex items-center gap-2 text-xs text-foreground">
-                              <CheckCircle2 className="w-3.5 h-3.5 text-accent shrink-0" />
-                              <span>{ai.title}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          <MeetingManagementDashboard
+            meetings={meetings}
+            clientId={activeClientId}
+            canEdit={canEdit}
+            teamMembers={teamMembers}
+            onAddMeeting={handleAddMeeting}
+            onUpdateMeeting={handleUpdateMeeting}
+            onDeleteMeeting={handleDeleteMeeting}
+          />
         )}
 
         {/* ========================================================= */}

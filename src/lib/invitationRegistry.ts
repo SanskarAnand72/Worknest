@@ -1,5 +1,5 @@
-import { Client, ClientPortalUser, Company } from '@/types/revrecovery';
-import { SEED_CLIENTS, SEED_CLIENT_PORTAL_USERS, SEED_COMPANIES } from '@/lib/revrecoverySeed';
+import { Client, ClientPortalUser, Company, Meeting, LeadDeal, LeadActivity, EmailOutreachStatsRecord } from '@/types/revrecovery';
+import { SEED_CLIENTS, SEED_CLIENT_PORTAL_USERS, SEED_COMPANIES, SEED_MEETINGS, SEED_LEADS, SEED_ACTIVITIES } from '@/lib/revrecoverySeed';
 
 export interface DiagnosticInfo {
   code: string;
@@ -23,6 +23,10 @@ export interface InvitationRegistry {
   companies: Map<string, Company>;
   clients: Map<string, Client>;
   portalUsers: Map<string, ClientPortalUser>;
+  meetings: Map<string, Meeting>;
+  leads: Map<string, LeadDeal>;
+  activities: Map<string, LeadActivity>;
+  emailRecords: Map<string, EmailOutreachStatsRecord>;
   aliases: Map<string, string>; // maps (clientId | companyId | slug) -> canonicalOrgKey (lowercased)
   credentialHashes: Map<string, string>; // maps normalizedEmail -> password hash
   unverifiedEmails: Set<string>; // tracks emails requiring verification
@@ -34,6 +38,10 @@ const globalRegistry: InvitationRegistry = {
   companies: new Map(),
   clients: new Map(),
   portalUsers: new Map(),
+  meetings: new Map(),
+  leads: new Map(),
+  activities: new Map(),
+  emailRecords: new Map(),
   aliases: new Map(),
   credentialHashes: new Map(),
   unverifiedEmails: new Set(),
@@ -218,6 +226,82 @@ export function registerPortalUser(user: ClientPortalUser) {
   }
 }
 
+export function registerMeeting(meeting: Meeting) {
+  const reg = ensureRegistryInitialized();
+  if (!meeting || !meeting.id) return;
+  reg.meetings.set(meeting.id, meeting);
+}
+
+export function deleteMeetingFromRegistry(meetingId: string) {
+  const reg = ensureRegistryInitialized();
+  reg.meetings.delete(meetingId);
+}
+
+export function registerLead(lead: LeadDeal) {
+  const reg = ensureRegistryInitialized();
+  if (!lead || !lead.id) return;
+  reg.leads.set(lead.id, lead);
+}
+
+export function deleteLeadFromRegistry(leadId: string) {
+  const reg = ensureRegistryInitialized();
+  reg.leads.delete(leadId);
+}
+
+export function registerActivity(activity: LeadActivity) {
+  const reg = ensureRegistryInitialized();
+  if (!activity || !activity.id) return;
+  reg.activities.set(activity.id, activity);
+}
+
+export function deleteActivityFromRegistry(activityId: string) {
+  const reg = ensureRegistryInitialized();
+  reg.activities.delete(activityId);
+}
+
+export function getClientMeetings(clientId: string): Meeting[] {
+  const reg = ensureRegistryInitialized();
+  const client = reg.clients.get(clientId);
+  return Array.from(reg.meetings.values()).filter(
+    (m) => m.relatedClientId === clientId || (m as any).clientId === clientId || (client?.companyId && m.relatedCompanyId === client.companyId)
+  );
+}
+
+export function getClientLeads(clientId: string): LeadDeal[] {
+  const reg = ensureRegistryInitialized();
+  const client = reg.clients.get(clientId);
+  return Array.from(reg.leads.values()).filter(
+    (l) => l.clientId === clientId || (client?.companyId && l.companyId === client.companyId)
+  );
+}
+
+export function getClientActivities(clientId: string): LeadActivity[] {
+  const reg = ensureRegistryInitialized();
+  const client = reg.clients.get(clientId);
+  return Array.from(reg.activities.values()).filter(
+    (a) => a.clientId === clientId || (client?.companyId && a.companyId === client.companyId)
+  );
+}
+
+export function registerEmailRecord(record: EmailOutreachStatsRecord) {
+  const reg = ensureRegistryInitialized();
+  if (!record || !record.id) return;
+  reg.emailRecords.set(record.id, record);
+}
+
+export function deleteEmailRecordFromRegistry(recordId: string) {
+  const reg = ensureRegistryInitialized();
+  reg.emailRecords.delete(recordId);
+}
+
+export function getClientEmailRecords(clientId: string): EmailOutreachStatsRecord[] {
+  const reg = ensureRegistryInitialized();
+  const client = reg.clients.get(clientId);
+  return Array.from(reg.emailRecords.values()).filter(
+    (r) => r.clientId === clientId || (client?.companyId && r.companyId === client.companyId)
+  );
+}
+
 /**
  * Batch register clients, companies, and users from client-side synchronization
  */
@@ -229,6 +313,10 @@ export function registerBatch(data: {
   companies?: Company[];
   portalUsers?: ClientPortalUser[];
   users?: ClientPortalUser[];
+  meetings?: Meeting[];
+  leads?: LeadDeal[];
+  activities?: LeadActivity[];
+  emailRecords?: EmailOutreachStatsRecord[];
 }) {
   const reg = ensureRegistryInitialized();
 
@@ -252,10 +340,30 @@ export function registerBatch(data: {
     usersList.forEach((u) => registerPortalUser(u));
   }
 
+  if (Array.isArray(data.meetings)) {
+    data.meetings.forEach((m) => registerMeeting(m));
+  }
+
+  if (Array.isArray(data.leads)) {
+    data.leads.forEach((l) => registerLead(l));
+  }
+
+  if (Array.isArray(data.activities)) {
+    data.activities.forEach((a) => registerActivity(a));
+  }
+
+  if (Array.isArray(data.emailRecords)) {
+    data.emailRecords.forEach((r) => registerEmailRecord(r));
+  }
+
   return {
     registeredClients: reg.clients.size,
     registeredUsers: reg.portalUsers.size,
     registeredCompanies: reg.companies.size,
+    registeredMeetings: reg.meetings.size,
+    registeredLeads: reg.leads.size,
+    registeredActivities: reg.activities.size,
+    registeredEmailRecords: reg.emailRecords.size,
   };
 }
 

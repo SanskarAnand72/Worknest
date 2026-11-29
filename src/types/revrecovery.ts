@@ -30,7 +30,7 @@ export type MeetingType =
   | 'Campaign Review'
   | 'Monthly Review'
   | 'One-to-One';
-export type MeetingOutcome = 'Scheduled' | 'Completed' | 'Rescheduled' | 'Cancelled' | 'No Show';
+export type MeetingOutcome = 'Scheduled' | 'Completed' | 'Rescheduled' | 'Cancelled' | 'No Show' | 'Pending';
 
 export interface Company {
   id: string;
@@ -101,8 +101,11 @@ export interface LeadDeal {
   isPositiveReply?: boolean;
   meetingStatus?: 'None' | 'Booked' | 'Completed' | 'Cancelled' | 'Attended';
   proposalStatus?: ProposalStatus;
-  dealStatus?: 'Open' | 'Won' | 'Lost';
+  dealStatus?: 'Open' | 'Won' | 'Lost' | 'In Progress';
   closedAt?: number;
+  closingDate?: string;
+  prospectName?: string;
+  companyName?: string;
   notes: string;
   tags?: string[];
   customFields?: Record<string, any>;
@@ -145,6 +148,17 @@ export interface ClientOperationalMetrics {
   meetingsCompleted: number;
   dealsClosed: number;
   revenueGenerated: number;
+  connectionRequestsSent?: number;
+  connectionRequestsAccepted?: number;
+  messagesSent?: number;
+  repliesReceived?: number;
+  meetingsUpcoming?: number;
+  meetingsCancelled?: number;
+  meetingsRescheduled?: number;
+  meetingsPending?: number;
+  dealsLost?: number;
+  dealsInProgress?: number;
+  potentialDealValue?: number;
   internalNotes?: string;
   updatedBy: string;
   updatedAt: number;
@@ -162,6 +176,16 @@ export interface ClientPortalSettings {
     monthlyQualified?: number;
     targetConversionRate?: number;
     targetRevenue?: number;
+    connectionRequestsSent?: number;
+    connectionRequestsAccepted?: number;
+    messagesSent?: number;
+    repliesReceived?: number;
+    positiveReplies?: number;
+    qualifiedProspects?: number;
+    meetingsBooked?: number;
+    dealsWon?: number;
+    dealsLost?: number;
+    potentialDealValue?: number;
   };
   sharedDocIds: string[];
   sharedNotes?: string;
@@ -194,7 +218,7 @@ export interface Client {
   commercialTerms: string;
   contractStatus: 'Active' | 'Pending Renewal' | 'Paused' | 'Terminated';
   portalAccessStatus?: PortalAccessStatus;
-  operationalMetrics?: ClientOperationalMetrics;
+  operationalMetrics?: Partial<ClientOperationalMetrics>;
   monthlyValue: number;
   currency?: string;
   startDate: string;
@@ -290,10 +314,18 @@ export interface MeetingActionItem {
   convertedToTaskId?: string;
 }
 
+export interface MeetingRescheduleRecord {
+  previousDate: string;
+  previousTime: string;
+  previousTimeZone?: string;
+  rescheduledAt: number;
+  reason?: string;
+}
+
 export interface Meeting {
   id: string;
   title: string;
-  type: MeetingType;
+  type: MeetingType | string;
   date: string;
   time: string;
   durationMinutes: number;
@@ -306,6 +338,15 @@ export interface Meeting {
   decisions: string;
   actionItems: MeetingActionItem[];
   outcome: MeetingOutcome;
+  status?: MeetingOutcome;
+  meetingType?: string;
+  prospectName?: string;
+  companyName?: string;
+  emailOrLinkedIn?: string;
+  timeZone?: string;
+  meetingLink?: string;
+  assignedTeamMember?: string;
+  rescheduleHistory?: MeetingRescheduleRecord[];
   followUpDate?: string;
   createdAt: number;
   updatedAt: number;
@@ -448,7 +489,113 @@ export type ActivityType =
   | 'deal_won'
   | 'deal_lost'
   | 'note_added'
-  | 'status_changed';
+  | 'status_changed'
+  | 'email_sent'
+  | 'email_delivered'
+  | 'email_opened'
+  | 'email_bounced'
+  | 'email_unsubscribed'
+  | 'email_reply'
+  | 'email_reply_positive'
+  | 'email_reply_negative'
+  | 'email_reply_neutral';
+
+export interface EmailOutreachStatsRecord {
+  id: string;
+  clientId: string;
+  companyId?: string;
+  date: string; // YYYY-MM-DD
+  campaign?: string;
+  campaignName?: string;
+  recordedBy?: string;
+  notes?: string;
+
+  // 1. Email Outreach Metrics
+  totalProspectsContacted: number;
+  newProspectsContacted: number;
+  totalEmailsSent: number;
+  emailsDelivered: number;
+  emailsOpened: number;
+  followUpEmailsSent: number;
+  emailsBounced: number;
+  emailsUnsubscribed: number;
+  totalRepliesReceived: number;
+  noResponse: number;
+  positiveReplies: number; // Interested
+  negativeReplies: number; // Not Interested
+  interestedProspects?: number;
+  notInterestedProspects?: number;
+  neutralReplies: number;
+  qualifiedProspects: number;
+  prospectsAwaitingFollowUp: number;
+
+  // 2. Meeting Conversion Metrics
+  meetingsBooked?: number;
+  interestedNotBooked?: number;
+  interestedMeetingsNotBooked?: number;
+  meetingsAwaitingConfirmation?: number;
+  upcomingMeetings?: number;
+  meetingsCompleted?: number;
+  meetingsCancelled?: number;
+  meetingsRescheduled?: number;
+  meetingNoShows?: number;
+
+  // 3. Sales Conversion Metrics
+  dealsInProgress?: number;
+  dealsClosedWon?: number;
+  dealsLost?: number;
+  revenueGenerated?: number;
+  potentialRevenue?: number;
+
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface EmailOutreachMetricsSummary {
+  totalProspectsContacted: number;
+  newProspectsContacted: number;
+  totalEmailsSent: number;
+  emailsDelivered: number;
+  emailsOpened: number;
+  followUpEmailsSent: number;
+  emailsBounced: number;
+  emailsUnsubscribed: number;
+  totalRepliesReceived: number;
+  noResponse: number;
+  positiveReplies: number;
+  negativeReplies: number;
+  interestedProspects?: number;
+  notInterestedProspects?: number;
+  neutralReplies: number;
+  qualifiedProspects: number;
+  prospectsAwaitingFollowUp: number;
+
+  meetingsBooked: number;
+  interestedNotBooked: number;
+  interestedMeetingsNotBooked?: number;
+  meetingsAwaitingConfirmation: number;
+  upcomingMeetings: number;
+  meetingsCompleted: number;
+  meetingsCancelled: number;
+  meetingsRescheduled: number;
+  meetingNoShows: number;
+
+  dealsInProgress: number;
+  dealsClosedWon: number;
+  dealsLost: number;
+  revenueGenerated: number;
+  potentialRevenue: number;
+
+  // Calculated Performance Rates (Zero-safe)
+  emailDeliveryRate: number;
+  emailOpenRate: number;
+  replyRate: number;
+  positiveReplyRate: number;
+  bounceRate: number;
+  meetingBookingRate: number;
+  meetingCompletionRate: number;
+  dealClosingRate: number;
+}
 
 export interface LeadActivity {
   id: string;
@@ -456,6 +603,8 @@ export interface LeadActivity {
   clientId?: string;
   leadId?: string;
   contactId?: string;
+  prospectName?: string;
+  companyName?: string;
   type: ActivityType;
   title: string;
   notes?: string;
