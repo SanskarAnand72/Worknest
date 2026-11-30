@@ -41,11 +41,13 @@ import {
   Info,
   Key,
   EyeOff,
+  X,
 } from 'lucide-react';
 import {
   Client,
   ClientDiscoveryQuestionnaire,
   ClientOperationalMetrics,
+  ClientPortalUser,
   ClientRole,
   getClientPortalAccessStatus,
 } from '@/types/revrecovery';
@@ -95,6 +97,7 @@ export const ClientsView: React.FC = () => {
     inviteClientPortalUser,
     resendClientPortalInvitation,
     revokeClientPortalUser,
+    restoreClientPortalUser,
     deleteClientPortalUser,
     updateClientPortalUserRole,
     updateClientPortalUser,
@@ -155,24 +158,29 @@ export const ClientsView: React.FC = () => {
 
   // Client Portal Tab Local State
   const [portalInviteEmail, setPortalInviteEmail] = useState('');
-  const [portalInviteName, setPortalInviteName] = useState('');
-  const [portalInviteRole, setPortalInviteRole] = useState<ClientRole>('client_admin');
   const [portalPassword, setPortalPassword] = useState('');
+  const [portalConfirmPassword, setPortalConfirmPassword] = useState('');
   const [showPortalPassword, setShowPortalPassword] = useState(false);
+  const [showPortalConfirmPassword, setShowPortalConfirmPassword] = useState(false);
   const [isSavingAccess, setIsSavingAccess] = useState(false);
   const [lastCreatedCredentials, setLastCreatedCredentials] = useState<{
     email: string;
     password?: string;
     portalUrl: string;
   } | null>(null);
+  const [copiedLoginLink, setCopiedLoginLink] = useState(false);
   const [copiedCredentials, setCopiedCredentials] = useState(false);
   const [portalActionError, setPortalActionError] = useState<string | null>(null);
   const [portalActionSuccess, setPortalActionSuccess] = useState<string | null>(null);
-  const [copiedLink, setCopiedLink] = useState(false);
-  const [copiedInviteMsg, setCopiedInviteMsg] = useState(false);
-  const [isUpdatingContactEmail, setIsUpdatingContactEmail] = useState(false);
-  const [newContactEmail, setNewContactEmail] = useState('');
-  const [isResendingVerification, setIsResendingVerification] = useState<string | null>(null);
+
+  // Reset Password Modal State
+  const [resetModalUser, setResetModalUser] = useState<ClientPortalUser | null>(null);
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [showResetConfirmPassword, setShowResetConfirmPassword] = useState(false);
+  const [isResettingPassword, setIsResettingPassword] = useState(false);
+  const [resetModalError, setResetModalError] = useState<string | null>(null);
 
   // Sync metrics form whenever activeClient changes
   useEffect(() => {
@@ -194,9 +202,7 @@ export const ClientsView: React.FC = () => {
         internalNotes: existing?.internalNotes || '',
         updatedBy: existing?.updatedBy || activeClient.accountOwner || 'Sarah Jenkins',
       });
-      setNewContactEmail(activeClient.contactEmail || activeContact?.email || '');
       setPortalInviteEmail(activeClient.contactEmail || activeContact?.email || '');
-      setPortalInviteName(activeContact?.name || activeCompany?.name || 'Client Lead');
       setMetricsError(null);
       setMetricsSuccess(null);
       setPortalActionError(null);
@@ -299,25 +305,6 @@ export const ClientsView: React.FC = () => {
     }
   };
 
-  // Update contact email
-  const handleUpdateContactEmail = async () => {
-    if (!activeClient || !newContactEmail.trim() || !newContactEmail.includes('@')) {
-      setPortalActionError('Please enter a valid client contact email.');
-      return;
-    }
-    try {
-      const emailLower = newContactEmail.trim().toLowerCase();
-      await updateClient(activeClient.id, {
-        contactEmail: emailLower,
-      });
-      setPortalInviteEmail(emailLower);
-      setIsUpdatingContactEmail(false);
-      setPortalActionSuccess('Contact email updated successfully.');
-      setTimeout(() => setPortalActionSuccess(null), 3000);
-    } catch (err: unknown) {
-      setPortalActionError('Failed to update contact email.');
-    }
-  };
 
   // Generate a strong random password helper
   const handleGeneratePassword = () => {
@@ -337,12 +324,17 @@ export const ClientsView: React.FC = () => {
 
     const emailTrimmed = portalInviteEmail.trim().toLowerCase();
     if (!emailTrimmed || !emailTrimmed.includes('@')) {
-      setPortalActionError('Please enter a valid business email address.');
+      setPortalActionError('Please enter a valid client business email address.');
       return;
     }
 
     if (!portalPassword || portalPassword.length < 6) {
-      setPortalActionError('Password must be at least 6 characters.');
+      setPortalActionError('Password must be at least 6 characters long.');
+      return;
+    }
+
+    if (portalPassword !== portalConfirmPassword) {
+      setPortalActionError('Password and Confirm Password do not match.');
       return;
     }
 
@@ -353,7 +345,7 @@ export const ClientsView: React.FC = () => {
     try {
       const passwordHash = hashPortalPassword(portalPassword);
 
-      // 1. Call server API to create/update Firebase Auth and link to client
+      // 1. Call server API to provision Firebase Auth and link to client
       const res = await fetch('/api/client-portal/create-access', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -361,9 +353,9 @@ export const ClientsView: React.FC = () => {
           clientId: activeClient.id,
           email: emailTrimmed,
           password: portalPassword,
+          confirmPassword: portalConfirmPassword,
           portalPasswordHash: passwordHash,
-          name: portalInviteName.trim() || activeCompany?.name || 'Client Representative',
-          role: portalInviteRole,
+          name: activeCompany?.name || 'Client Representative',
           client: activeClient,
           company: activeCompany,
         }),
@@ -374,18 +366,18 @@ export const ClientsView: React.FC = () => {
         throw new Error(data.error || 'Failed to create client portal access.');
       }
 
-      // 2. Update local store state: link representative to active client record and activate access
+      // 2. Update local store state
       const { user: linkedUser } = await inviteClientPortalUser(activeClient.id, {
         email: emailTrimmed,
-        name: portalInviteName.trim() || activeCompany?.name || 'Client Representative',
-        role: portalInviteRole,
+        name: activeCompany?.name || 'Client Representative',
+        role: 'client_admin',
       });
 
       await updateClientPortalUser(linkedUser.id, {
         clientId: activeClient.id,
         clientName: activeCompany?.name || 'Client',
         status: 'active',
-        role: portalInviteRole,
+        role: 'client_admin',
         portalPasswordHash: passwordHash,
       });
 
@@ -409,7 +401,7 @@ export const ClientsView: React.FC = () => {
         typeof window !== 'undefined' ? window.location.origin : 'https://worknest-seven-rosy.vercel.app';
       const portalUrl =
         data.portalUrl ||
-        `${origin}/client-portal/login?email=${encodeURIComponent(emailTrimmed)}&clientId=${encodeURIComponent(activeClient.id)}`;
+        `${origin}/client-portal/login?email=${encodeURIComponent(emailTrimmed)}`;
 
       setLastCreatedCredentials({
         email: emailTrimmed,
@@ -418,8 +410,10 @@ export const ClientsView: React.FC = () => {
       });
 
       setPortalActionSuccess(
-        `Portal access created for ${emailTrimmed}! Credentials are active and ready to share.`
+        `Client access successfully created and dashboard authorized for ${emailTrimmed}!`
       );
+      setPortalPassword('');
+      setPortalConfirmPassword('');
     } catch (err: unknown) {
       setPortalActionError(err instanceof Error ? err.message : 'Failed to save client access.');
     } finally {
@@ -427,29 +421,115 @@ export const ClientsView: React.FC = () => {
     }
   };
 
-  // Resend email verification link
-  const handleResendVerificationEmail = async (email: string) => {
-    setIsResendingVerification(email);
-    setPortalActionError(null);
-    setPortalActionSuccess(null);
+  // Admin Direct Password Reset Handler
+  const handleAdminResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetModalUser || !activeClient) return;
+
+    if (!resetNewPassword || resetNewPassword.length < 6) {
+      setResetModalError('New password must be at least 6 characters long.');
+      return;
+    }
+
+    if (resetNewPassword !== resetConfirmPassword) {
+      setResetModalError('Password and Confirm Password do not match.');
+      return;
+    }
+
+    setIsResettingPassword(true);
+    setResetModalError(null);
 
     try {
-      const res = await fetch('/api/client-portal/verify-email', {
+      const res = await fetch('/api/client-portal/reset-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'resend', email }),
+        body: JSON.stringify({
+          action: 'adminReset',
+          clientId: activeClient.id,
+          email: resetModalUser.email,
+          newPassword: resetNewPassword,
+          confirmPassword: resetConfirmPassword,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to reset client password.');
+      }
+
+      const passwordHash = hashPortalPassword(resetNewPassword);
+      await updateClientPortalUser(resetModalUser.id, {
+        portalPasswordHash: passwordHash,
+        status: 'active',
+      });
+
+      setPortalActionSuccess(`Password for ${resetModalUser.email} has been securely updated.`);
+      setResetModalUser(null);
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+    } catch (err: unknown) {
+      setResetModalError(err instanceof Error ? err.message : 'Error resetting password.');
+    } finally {
+      setIsResettingPassword(false);
+    }
+  };
+
+  // Revoke Client Access Handler
+  const handleRevokeAccess = async (user: ClientPortalUser) => {
+    if (!activeClient) return;
+    try {
+      await revokeClientPortalUser(user.id);
+      const res = await fetch('/api/client-portal/create-access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'revokeAccess',
+          clientId: activeClient.id,
+          email: user.email,
+        }),
       });
       const data = await res.json();
-      if (res.ok && data.success) {
-        setPortalActionSuccess(data.message || `Verification link dispatched to ${email}!`);
-      } else {
-        setPortalActionError(data.error || 'Failed to dispatch verification email.');
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to revoke access.');
       }
+      setPortalActionSuccess(`Client access revoked for ${user.email}.`);
     } catch (err: unknown) {
-      setPortalActionError(err instanceof Error ? err.message : 'Error sending verification link.');
-    } finally {
-      setIsResendingVerification(null);
+      setPortalActionError(err instanceof Error ? err.message : 'Failed to revoke access.');
     }
+  };
+
+  // Restore Client Access Handler
+  const handleRestoreAccess = async (user: ClientPortalUser) => {
+    if (!activeClient) return;
+    try {
+      await restoreClientPortalUser(user.id);
+      const res = await fetch('/api/client-portal/create-access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'restoreAccess',
+          clientId: activeClient.id,
+          email: user.email,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to restore access.');
+      }
+      setPortalActionSuccess(`Client access restored for ${user.email}.`);
+    } catch (err: unknown) {
+      setPortalActionError(err instanceof Error ? err.message : 'Failed to restore access.');
+    }
+  };
+
+  // Copy login link handler
+  const handleCopyLoginLink = (userEmail?: string) => {
+    const targetEmail = userEmail || portalInviteEmail || activeClient?.contactEmail || '';
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://worknest-seven-rosy.vercel.app';
+    const loginUrl = `${origin}/client-portal/login?email=${encodeURIComponent(targetEmail.toLowerCase().trim())}`;
+    navigator.clipboard.writeText(loginUrl);
+    setCopiedLoginLink(true);
+    setTimeout(() => setCopiedLoginLink(false), 3000);
   };
 
   // Copy full credentials message
@@ -468,56 +548,6 @@ Log in directly with these credentials to view your performance dashboard.`;
     setTimeout(() => setCopiedCredentials(false), 2500);
   };
 
-  // Copy portal login link
-  const handleCopyPortalLink = (email?: string) => {
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-    const clientEmail = email || activeClient?.contactEmail || '';
-    const link = `${origin}/client-portal/login?email=${encodeURIComponent(clientEmail)}&clientId=${activeClient?.id || ''}`;
-    navigator.clipboard.writeText(link);
-    setCopiedLink(true);
-    setTimeout(() => setCopiedLink(false), 2500);
-
-    if (activeClient) {
-      fetch('/api/client-portal/invitation', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client: activeClient,
-          company: activeCompany,
-        }),
-      }).catch(() => {});
-    }
-  };
-
-  // Copy invitation message
-  const handleCopyInviteMessage = () => {
-    if (!activeClient) return;
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-    const email = activeClient.contactEmail || activeContact?.email || 'your-email@company.com';
-    const portalUrl = `${origin}/client-portal/login?email=${encodeURIComponent(email)}&clientId=${activeClient.id}`;
-
-    const message = `Hello,
-
-You are invited to access the RevRecovery Client Portal for ${activeCompany?.name || 'your company'}.
-In this secure portal, you can monitor live lead research, campaign outreach progress, qualified prospects, and scheduled discovery meetings.
-
-Portal Login URL:
-${portalUrl}
-
-Your Authorized Login Email: ${email}
-
-First-Time Access:
-1. Open the portal URL above.
-2. Enter your email and choose your portal password to activate your account.
-3. Once your password is set, you will enter your authorized portal dashboard directly.
-
-Best regards,
-RevRecovery Growth Team`;
-
-    navigator.clipboard.writeText(message);
-    setCopiedInviteMsg(true);
-    setTimeout(() => setCopiedInviteMsg(false), 2500);
-  };
 
   // Overall metrics
   const activeClientsCount = nonArchivedClients.filter((c) => c.contractStatus === 'Active').length;
@@ -1352,7 +1382,7 @@ RevRecovery Growth Team`;
                 </div>
               )}
 
-              {/* TAB 7: CLIENT PORTAL ACCESS (GRANT ACCESS BY EMAIL & STABLE LOGIN URL) */}
+              {/* TAB 7: CLIENT PORTAL ACCESS */}
               {activeTab === 'portal' && (
                 <div className="space-y-6 max-w-4xl">
                   {/* Access Governance Banner */}
@@ -1368,11 +1398,11 @@ RevRecovery Growth Team`;
                             portalStatus
                           )}`}
                         >
-                          {portalStatus}
+                          {portalStatus === 'Revoked' ? 'Disabled' : portalStatus}
                         </span>
                       </div>
                       <p className="text-xs text-muted-foreground mt-0.5">
-                        Secure email invitation flow. Client representatives authenticate to see only their authorized data.
+                        Administrator-provisioned access. Client representatives authenticate directly to view their read-only dashboard.
                       </p>
                     </div>
 
@@ -1388,209 +1418,192 @@ RevRecovery Growth Team`;
                         <Eye className="w-3.5 h-3.5" />
                         <span>Preview Portal</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActionClient(activeClient);
-                          setPortalModalOpen(true);
-                        }}
-                        className="px-3.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-xs font-semibold text-foreground flex items-center gap-1.5 transition-colors shadow-xs"
-                      >
-                        <Sliders className="w-3.5 h-3.5 text-accent" />
-                        <span>Advanced Permissions</span>
-                      </button>
                     </div>
                   </div>
 
                   {/* Feedback Alerts */}
                   {portalActionError && (
-                    <div className="p-3.5 bg-destructive/10 border border-destructive/20 text-destructive rounded-xl text-xs flex items-center gap-2">
-                      <AlertCircle className="w-4 h-4 shrink-0" />
-                      <span>{portalActionError}</span>
+                    <div className="p-3.5 bg-destructive/10 border border-destructive/20 text-destructive rounded-xl text-xs flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                        <span>{portalActionError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPortalActionError(null)}
+                        className="p-1 hover:bg-destructive/20 rounded text-destructive"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   )}
 
                   {portalActionSuccess && (
-                    <div className="p-3.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 rounded-xl text-xs flex items-center gap-2">
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      <span>{portalActionSuccess}</span>
+                    <div className="p-3.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 rounded-xl text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        <span>{portalActionSuccess}</span>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyLoginLink(portalInviteEmail || activeClient.contactEmail)}
+                          className="px-2.5 py-1 rounded-md border border-emerald-500/30 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 text-xs font-semibold flex items-center gap-1 transition-colors"
+                        >
+                          {copiedLoginLink ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-400" />
+                              <span>Copied Link!</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              <span>Copy Login Link</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPortalActionSuccess(null)}
+                          className="p-1 hover:bg-emerald-500/20 rounded text-emerald-500"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   )}
 
-                  {/* Section 1: Client Contact Email & Direct Actions */}
-                  <div className="p-4 rounded-xl border border-border bg-muted/20 space-y-4">
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                      Client Contact Email & Portal Access
-                    </h4>
+                  {/* Section 1: Simple Create Client Access Form */}
+                  <div className="p-5 rounded-xl border border-border bg-card space-y-4">
+                    <div className="flex items-center justify-between border-b border-border pb-3">
+                      <div>
+                        <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
+                          <Key className="w-3.5 h-3.5 text-sky-500" />
+                          <span>Create Client Access</span>
+                        </h4>
+                        <p className="text-[11px] text-muted-foreground mt-0.5">
+                          Provision secure authentication credentials for {activeCompany.name} representatives.
+                        </p>
+                      </div>
+                    </div>
 
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-card p-3 rounded-xl border border-border text-xs">
-                      <div className="space-y-0.5">
-                        <span className="text-muted-foreground text-[11px] block">Primary Client Contact Email:</span>
-                        {!isUpdatingContactEmail ? (
-                          <div className="flex items-center gap-2">
-                            <span className="font-bold text-foreground font-mono text-sm">
-                              {activeClient.contactEmail || activeContact?.email || 'No email assigned'}
-                            </span>
+                    <form onSubmit={handleSaveClientAccess} className="space-y-4 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        {/* 1. Client Name (Auto-selected from existing client record) */}
+                        <div>
+                          <label className="block text-muted-foreground font-medium mb-1">
+                            Client Name (Organization)
+                          </label>
+                          <input
+                            type="text"
+                            readOnly
+                            disabled
+                            value={activeCompany?.name || 'Selected Client'}
+                            className="w-full px-3 py-2 bg-muted/30 border border-border rounded-lg text-foreground/80 cursor-not-allowed font-medium text-xs"
+                          />
+                          <span className="text-[10px] text-muted-foreground mt-1 block">
+                            Automatically selected from the client record.
+                          </span>
+                        </div>
+
+                        {/* 2. Client Email Address */}
+                        <div>
+                          <label className="block text-muted-foreground font-medium mb-1">
+                            Client Email Address *
+                          </label>
+                          <input
+                            type="email"
+                            required
+                            placeholder="client@company.com"
+                            value={portalInviteEmail}
+                            onChange={(e) => setPortalInviteEmail(e.target.value)}
+                            className="w-full px-3 py-2 bg-muted/50 border border-border rounded-lg text-foreground focus:outline-none focus:ring-1 focus:ring-primary text-xs font-mono"
+                          />
+                          <span className="text-[10px] text-muted-foreground mt-1 block">
+                            Email address used to log into the client portal.
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        {/* 3. Password */}
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="block text-muted-foreground font-medium">Password *</label>
                             <button
                               type="button"
-                              onClick={() => setIsUpdatingContactEmail(true)}
-                              className="text-accent hover:underline text-[11px]"
+                              onClick={handleGeneratePassword}
+                              className="text-[10px] text-sky-500 hover:text-sky-400 font-medium underline"
                             >
-                              Edit
+                              Generate
                             </button>
                           </div>
-                        ) : (
-                          <div className="flex items-center gap-2 pt-1">
+                          <div className="relative">
                             <input
-                              type="email"
-                              value={newContactEmail}
-                              onChange={(e) => setNewContactEmail(e.target.value)}
-                              placeholder="client@company.com"
-                              className="px-2.5 py-1 text-xs bg-muted/50 border border-border rounded-lg text-foreground font-mono focus:outline-none focus:ring-1 focus:ring-primary"
+                              type={showPortalPassword ? 'text' : 'password'}
+                              required
+                              placeholder="Minimum 6 characters"
+                              value={portalPassword}
+                              onChange={(e) => setPortalPassword(e.target.value)}
+                              className="w-full pl-3 pr-8 py-2 bg-muted/50 border border-border rounded-lg text-foreground focus:outline-none focus:ring-1 focus:ring-primary text-xs font-mono"
                             />
                             <button
                               type="button"
-                              onClick={handleUpdateContactEmail}
-                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold"
+                              onClick={() => setShowPortalPassword(!showPortalPassword)}
+                              className="absolute right-2.5 top-2.5 text-muted-foreground hover:text-foreground"
                             >
-                              Save
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setIsUpdatingContactEmail(false)}
-                              className="px-2.5 py-1 border border-border hover:bg-muted text-muted-foreground rounded-lg text-xs"
-                            >
-                              Cancel
+                              {showPortalPassword ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
                             </button>
                           </div>
-                        )}
-                      </div>
-
-                      {/* Quick Sharing Actions */}
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleCopyPortalLink()}
-                          className="px-3 py-1.5 rounded-lg border border-border bg-muted/40 hover:bg-muted text-xs font-medium text-foreground flex items-center gap-1.5 transition-colors"
-                          title="Copy direct portal login URL"
-                        >
-                          {copiedLink ? (
-                            <>
-                              <Check className="w-3.5 h-3.5 text-emerald-500" />
-                              <span className="text-emerald-500 font-semibold">Copied URL!</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5" />
-                              <span>Copy Portal Link</span>
-                            </>
-                          )}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={handleCopyInviteMessage}
-                          className="px-3 py-1.5 rounded-lg border border-border bg-muted/40 hover:bg-muted text-xs font-medium text-foreground flex items-center gap-1.5 transition-colors"
-                          title="Copy invitation message text"
-                        >
-                          {copiedInviteMsg ? (
-                            <>
-                              <Check className="w-3.5 h-3.5 text-emerald-500" />
-                              <span className="text-emerald-500 font-semibold">Copied Message!</span>
-                            </>
-                          ) : (
-                            <>
-                              <Mail className="w-3.5 h-3.5" />
-                              <span>Copy Invite Message</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Section 2: Set Up Client Portal Access (Email & Password) */}
-                  <div className="p-4 rounded-xl border border-border bg-card space-y-4">
-                    <div className="flex items-center justify-between">
-                      <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
-                        <Key className="w-3.5 h-3.5 text-sky-500" />
-                        <span>Set Up Client Portal Access</span>
-                      </h4>
-                      <span className="text-[11px] text-muted-foreground">
-                        Manual credentials flow — client logs in directly
-                      </span>
-                    </div>
-
-                    <form onSubmit={handleSaveClientAccess} className="grid grid-cols-1 sm:grid-cols-12 gap-3 text-xs">
-                      <div className="sm:col-span-3">
-                        <label className="block text-muted-foreground font-medium mb-1">Representative Name</label>
-                        <input
-                          type="text"
-                          placeholder="e.g. Jordan Blake"
-                          value={portalInviteName}
-                          onChange={(e) => setPortalInviteName(e.target.value)}
-                          className="w-full px-3 py-2 bg-muted/50 border border-border rounded-lg text-foreground focus:outline-none focus:ring-1 focus:ring-primary text-xs"
-                        />
-                      </div>
-
-                      <div className="sm:col-span-3">
-                        <label className="block text-muted-foreground font-medium mb-1">Client Email *</label>
-                        <input
-                          type="email"
-                          required
-                          placeholder="client@company.com"
-                          value={portalInviteEmail}
-                          onChange={(e) => setPortalInviteEmail(e.target.value)}
-                          className="w-full px-3 py-2 bg-muted/50 border border-border rounded-lg text-foreground focus:outline-none focus:ring-1 focus:ring-primary text-xs font-mono"
-                        />
-                      </div>
-
-                      <div className="sm:col-span-4">
-                        <div className="flex items-center justify-between mb-1">
-                          <label className="block text-muted-foreground font-medium">Set Password *</label>
-                          <button
-                            type="button"
-                            onClick={handleGeneratePassword}
-                            className="text-[10px] text-sky-500 hover:text-sky-400 font-medium underline"
-                          >
-                            Generate
-                          </button>
                         </div>
-                        <div className="relative">
-                          <input
-                            id="portal-password-input"
-                            type={showPortalPassword ? 'text' : 'password'}
-                            required
-                            placeholder="Min 6 characters"
-                            value={portalPassword}
-                            onChange={(e) => setPortalPassword(e.target.value)}
-                            className="w-full pl-3 pr-8 py-2 bg-muted/50 border border-border rounded-lg text-foreground focus:outline-none focus:ring-1 focus:ring-primary text-xs font-mono"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setShowPortalPassword(!showPortalPassword)}
-                            className="absolute right-2.5 top-2.5 text-muted-foreground hover:text-foreground"
-                          >
-                            {showPortalPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          </button>
+
+                        {/* 4. Confirm Password */}
+                        <div>
+                          <label className="block text-muted-foreground font-medium mb-1">Confirm Password *</label>
+                          <div className="relative">
+                            <input
+                              type={showPortalConfirmPassword ? 'text' : 'password'}
+                              required
+                              placeholder="Confirm password"
+                              value={portalConfirmPassword}
+                              onChange={(e) => setPortalConfirmPassword(e.target.value)}
+                              className="w-full pl-3 pr-8 py-2 bg-muted/50 border border-border rounded-lg text-foreground focus:outline-none focus:ring-1 focus:ring-primary text-xs font-mono"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowPortalConfirmPassword(!showPortalConfirmPassword)}
+                              className="absolute right-2.5 top-2.5 text-muted-foreground hover:text-foreground"
+                            >
+                              {showPortalConfirmPassword ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
                         </div>
                       </div>
 
-                      <div className="sm:col-span-2 flex items-end">
+                      {/* 5. Create Access button */}
+                      <div className="pt-2 flex justify-end">
                         <button
                           type="submit"
                           disabled={isSavingAccess}
-                          className="w-full py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-lg font-semibold text-xs transition-colors flex items-center justify-center gap-1.5 shadow-xs disabled:opacity-50"
+                          className="px-5 py-2.5 bg-sky-600 hover:bg-sky-500 text-white rounded-lg font-semibold text-xs transition-colors flex items-center justify-center gap-2 shadow-xs disabled:opacity-50"
                         >
                           {isSavingAccess ? (
                             <>
                               <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                              <span>Saving...</span>
+                              <span>Creating Account & Authorizing...</span>
                             </>
                           ) : (
                             <>
                               <Key className="w-3.5 h-3.5" />
-                              <span>Save / Create Access</span>
+                              <span>Create Access</span>
                             </>
                           )}
                         </button>
@@ -1599,20 +1612,29 @@ RevRecovery Growth Team`;
 
                     {/* Active Credentials Card */}
                     {lastCreatedCredentials && (
-                      <div className="p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 space-y-2.5 animate-in fade-in duration-200">
+                      <div className="p-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 space-y-3 animate-in fade-in duration-200">
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                           <div className="flex items-center gap-2 text-emerald-400 font-semibold text-xs">
                             <CheckCircle2 className="w-4 h-4 shrink-0" />
-                            <span>Access Active — Credentials Ready to Send</span>
+                            <span>Access Successfully Created — Credentials Ready</span>
                           </div>
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => handleCopyPortalLink(lastCreatedCredentials.email)}
+                              onClick={() => handleCopyLoginLink(lastCreatedCredentials.email)}
                               className="px-2.5 py-1 bg-card hover:bg-muted border border-border rounded-md text-[11px] font-medium text-foreground flex items-center gap-1 transition-colors"
                             >
-                              <Copy className="w-3 h-3" />
-                              <span>Copy Link</span>
+                              {copiedLoginLink ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-500" />
+                                  <span className="text-emerald-500 font-semibold">Copied!</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy Login Link</span>
+                                </>
+                              )}
                             </button>
                             <button
                               type="button"
@@ -1634,7 +1656,7 @@ RevRecovery Growth Team`;
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] bg-card/60 p-2.5 rounded-lg border border-border">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] bg-card/60 p-3 rounded-lg border border-border">
                           <div>
                             <span className="text-muted-foreground block text-[10px]">Client Email:</span>
                             <span className="font-mono font-bold text-foreground truncate block">
@@ -1648,7 +1670,7 @@ RevRecovery Growth Team`;
                             </span>
                           </div>
                           <div>
-                            <span className="text-muted-foreground block text-[10px]">Portal URL:</span>
+                            <span className="text-muted-foreground block text-[10px]">Direct Login URL:</span>
                             <span className="font-mono text-muted-foreground truncate block">
                               {lastCreatedCredentials.portalUrl}
                             </span>
@@ -1658,180 +1680,132 @@ RevRecovery Growth Team`;
                     )}
                   </div>
 
-                  {/* Section 3: Invited Client Representatives Table */}
+                  {/* Section 2: Admin Access Management Table */}
                   <div className="space-y-3">
                     <div className="flex items-center justify-between">
                       <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                        Authorized Portal Representatives ({clientPortalUsersList.length})
+                        Admin Access Management ({clientPortalUsersList.length})
                       </h4>
                     </div>
 
                     {clientPortalUsersList.length === 0 ? (
                       <div className="p-8 rounded-xl border border-dashed border-border text-center text-xs text-muted-foreground space-y-2">
                         <Users className="w-8 h-8 mx-auto text-muted-foreground/40" />
-                        <p>No client representatives have been configured yet for {activeCompany.name}.</p>
+                        <p>No client access configured yet for {activeCompany.name}.</p>
                         <p className="text-[11px] text-muted-foreground/80">
-                          Enter the client's email and password above to grant portal access.
+                          Use the form above to create access with email and password.
                         </p>
                       </div>
                     ) : (
                       <div className="border border-border rounded-xl divide-y divide-border overflow-hidden bg-card">
-                        {clientPortalUsersList.map((user) => (
-                          <div
-                            key={user.id}
-                            className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
-                          >
-                            <div className="flex items-center gap-3">
-                              <div className="w-8 h-8 rounded-full bg-sky-500/15 border border-sky-500/25 flex items-center justify-center font-bold text-sky-500 text-xs">
-                                {user.name.charAt(0).toUpperCase()}
-                              </div>
-                              <div>
-                                <div className="flex items-center gap-2">
-                                  <span className="font-semibold text-foreground">{user.name}</span>
-                                  <span
-                                    className={`px-1.5 py-0.2 rounded text-[10px] font-semibold border ${
-                                      user.status === 'revoked'
-                                        ? 'bg-rose-500/15 text-rose-500 border-rose-500/30'
-                                        : user.status === 'active'
-                                        ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
-                                        : 'bg-amber-500/15 text-amber-500 border-amber-500/30'
-                                    }`}
-                                  >
-                                    {user.status === 'revoked'
-                                      ? 'Revoked Access'
-                                      : user.status === 'active'
-                                      ? 'Active Access'
-                                      : 'Invitation Pending'}
-                                  </span>
-                                  <span className="px-1.5 py-0.2 rounded text-[10px] font-mono bg-muted text-muted-foreground capitalize">
-                                    {user.role.replace('_', ' ')}
-                                  </span>
+                        {clientPortalUsersList.map((user) => {
+                          const isRevoked = user.status === 'revoked';
+                          return (
+                            <div
+                              key={user.id}
+                              className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                            >
+                              <div className="flex items-center gap-3">
+                                <div
+                                  className={`w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs ${
+                                    isRevoked
+                                      ? 'bg-rose-500/15 border border-rose-500/25 text-rose-500'
+                                      : 'bg-sky-500/15 border border-sky-500/25 text-sky-500'
+                                  }`}
+                                >
+                                  {user.name ? user.name.charAt(0).toUpperCase() : 'C'}
                                 </div>
-                                <span className="text-[11px] text-muted-foreground font-mono">{user.email}</span>
+                                <div>
+                                  <div className="flex items-center gap-2">
+                                    <span className="font-semibold text-foreground">
+                                      {user.name || activeCompany.name}
+                                    </span>
+                                    <span
+                                      className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                                        isRevoked
+                                          ? 'bg-rose-500/15 text-rose-500 border-rose-500/30'
+                                          : 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
+                                      }`}
+                                    >
+                                      {isRevoked ? 'Disabled' : 'Active'}
+                                    </span>
+                                  </div>
+                                  <span className="text-[11px] text-muted-foreground font-mono">{user.email}</span>
+                                </div>
+                              </div>
+
+                              {/* Access Management Action Buttons */}
+                              <div className="flex items-center flex-wrap gap-2">
+                                {/* 1. Copy Login Link */}
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyLoginLink(user.email)}
+                                  className="px-2.5 py-1 rounded-md border border-border bg-card hover:bg-muted text-[11px] font-medium text-foreground transition-colors flex items-center gap-1"
+                                  title="Copy direct login link"
+                                >
+                                  <Copy className="w-3 h-3 text-muted-foreground" />
+                                  <span>Copy Login Link</span>
+                                </button>
+
+                                {/* 2. Reset Password Button */}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setResetModalUser(user);
+                                    setResetNewPassword('');
+                                    setResetConfirmPassword('');
+                                    setResetModalError(null);
+                                  }}
+                                  className="px-2.5 py-1 rounded-md border border-border bg-card hover:bg-muted text-[11px] font-medium text-foreground transition-colors flex items-center gap-1"
+                                  title="Reset password securely"
+                                >
+                                  <Key className="w-3 h-3 text-sky-500" />
+                                  <span>Reset Password</span>
+                                </button>
+
+                                {/* 3. Revoke or Restore Access Button */}
+                                {isRevoked ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRestoreAccess(user)}
+                                    className="px-2.5 py-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-500 text-[11px] font-semibold transition-colors flex items-center gap-1"
+                                    title="Restore client access"
+                                  >
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    <span>Restore Access</span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRevokeAccess(user)}
+                                    className="px-2.5 py-1 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 text-[11px] font-semibold transition-colors flex items-center gap-1"
+                                    title="Revoke client access"
+                                  >
+                                    <Lock className="w-3 h-3" />
+                                    <span>Revoke Access</span>
+                                  </button>
+                                )}
+
+                                {/* 4. Remove / Delete User */}
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    try {
+                                      await deleteClientPortalUser(user.id);
+                                      setPortalActionSuccess(`Account ${user.email} removed.`);
+                                    } catch (err) {
+                                      setPortalActionError('Failed to delete user.');
+                                    }
+                                  }}
+                                  className="p-1 rounded text-muted-foreground hover:text-rose-500 transition-colors ml-1"
+                                  title="Remove account"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
                               </div>
                             </div>
-
-                            {/* User Action Buttons */}
-                            <div className="flex items-center gap-2">
-                              {/* Change Password helper */}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setPortalInviteEmail(user.email);
-                                  setPortalInviteName(user.name);
-                                  setPortalInviteRole(user.role);
-                                  setPortalPassword('');
-                                  const pwInput = document.getElementById('portal-password-input');
-                                  pwInput?.focus();
-                                  setPortalActionSuccess(
-                                    `Ready to update password for ${user.email}. Enter a new password above and click Save / Create Access.`
-                                  );
-                                }}
-                                className="px-2.5 py-1 rounded-md border border-border bg-card hover:bg-muted text-[11px] font-medium text-foreground transition-colors flex items-center gap-1"
-                              >
-                                <Key className="w-3 h-3 text-sky-500" />
-                                <span>Change Password</span>
-                              </button>
-
-                              {/* Copy Portal Link */}
-                              <button
-                                type="button"
-                                onClick={() => handleCopyPortalLink(user.email)}
-                                className="px-2.5 py-1 rounded-md border border-border bg-card hover:bg-muted text-[11px] font-medium text-foreground transition-colors flex items-center gap-1"
-                              >
-                                <Copy className="w-3 h-3" />
-                                <span>Copy Link</span>
-                              </button>
-
-                              {/* Resend Verification Email */}
-                              <button
-                                type="button"
-                                disabled={isResendingVerification === user.email}
-                                onClick={() => handleResendVerificationEmail(user.email)}
-                                className="px-2.5 py-1 rounded-md border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 text-amber-500 text-[11px] font-medium transition-colors flex items-center gap-1 disabled:opacity-50"
-                                title="Resend email verification link"
-                              >
-                                {isResendingVerification === user.email ? (
-                                  <>
-                                    <RefreshCw className="w-3 h-3 animate-spin" />
-                                    <span>Sending...</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Mail className="w-3 h-3" />
-                                    <span>Resend Verification</span>
-                                  </>
-                                )}
-                              </button>
-
-                              {user.status !== 'revoked' ? (
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    try {
-                                      await revokeClientPortalUser(user.id);
-                                      fetch('/api/client-portal/invitation', {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({
-                                          user: { ...user, status: 'revoked' },
-                                          client: activeClient,
-                                          company: activeCompany,
-                                        }),
-                                      }).catch(() => {});
-                                      setPortalActionSuccess(`Access revoked for ${user.email}`);
-                                    } catch (err) {
-                                      setPortalActionError('Failed to revoke access.');
-                                    }
-                                  }}
-                                  className="px-2.5 py-1 rounded-md border border-rose-500/20 bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 text-[11px] font-medium transition-colors"
-                                >
-                                  Revoke Access
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    try {
-                                      await updateClientPortalUserRole(user.id, user.role);
-                                      fetch('/api/client-portal/invitation', {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({
-                                          user: { ...user, status: 'active', invitedAt: Date.now() },
-                                          client: activeClient,
-                                          company: activeCompany,
-                                        }),
-                                      }).catch(() => {});
-                                      setPortalActionSuccess(`Access restored for ${user.email}`);
-                                    } catch (err) {
-                                      setPortalActionError('Failed to restore access.');
-                                    }
-                                  }}
-                                  className="px-2.5 py-1 rounded-md border border-emerald-500/20 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-500 text-[11px] font-medium transition-colors"
-                                >
-                                  Restore Access
-                                </button>
-                              )}
-
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  try {
-                                    await deleteClientPortalUser(user.id);
-                                    setPortalActionSuccess(`User ${user.email} removed from organization.`);
-                                  } catch (err) {
-                                    setPortalActionError('Failed to delete user.');
-                                  }
-                                }}
-                                className="p-1 rounded text-muted-foreground hover:text-rose-500 transition-colors"
-                                title="Remove User"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -1883,6 +1857,116 @@ RevRecovery Growth Team`;
           setActionClient(null);
         }}
       />
+
+      {/* Reset Client Password Modal */}
+      {resetModalUser && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+          <div className="bg-card border border-border rounded-xl shadow-2xl max-w-md w-full overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+            <div className="p-4 border-b border-border flex items-center justify-between bg-muted/30">
+              <div className="flex items-center gap-2">
+                <Key className="w-4 h-4 text-sky-500" />
+                <h3 className="font-bold text-sm text-foreground">Reset Client Password</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetModalUser(null)}
+                className="p-1 text-muted-foreground hover:text-foreground rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAdminResetPassword} className="p-4 space-y-4 text-xs">
+              <div className="p-3 bg-muted/40 rounded-lg border border-border space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Client Organization:</span>
+                  <span className="font-semibold text-foreground">{activeCompany?.name}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Authorized Email:</span>
+                  <span className="font-mono text-foreground font-semibold">{resetModalUser.email}</span>
+                </div>
+              </div>
+
+              {resetModalError && (
+                <div className="p-2.5 bg-destructive/10 border border-destructive/20 text-destructive rounded-lg text-xs flex items-center gap-2">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{resetModalError}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-muted-foreground font-medium mb-1">New Password *</label>
+                <div className="relative">
+                  <input
+                    type={showResetPassword ? 'text' : 'password'}
+                    required
+                    placeholder="Minimum 6 characters"
+                    value={resetNewPassword}
+                    onChange={(e) => setResetNewPassword(e.target.value)}
+                    className="w-full pl-3 pr-8 py-2 bg-muted/50 border border-border rounded-lg text-foreground focus:outline-none focus:ring-1 focus:ring-primary text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetPassword(!showResetPassword)}
+                    className="absolute right-2.5 top-2.5 text-muted-foreground hover:text-foreground"
+                  >
+                    {showResetPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-muted-foreground font-medium mb-1">Confirm New Password *</label>
+                <div className="relative">
+                  <input
+                    type={showResetConfirmPassword ? 'text' : 'password'}
+                    required
+                    placeholder="Confirm new password"
+                    value={resetConfirmPassword}
+                    onChange={(e) => setResetConfirmPassword(e.target.value)}
+                    className="w-full pl-3 pr-8 py-2 bg-muted/50 border border-border rounded-lg text-foreground focus:outline-none focus:ring-1 focus:ring-primary text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetConfirmPassword(!showResetConfirmPassword)}
+                    className="absolute right-2.5 top-2.5 text-muted-foreground hover:text-foreground"
+                  >
+                    {showResetConfirmPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2 border-t border-border">
+                <button
+                  type="button"
+                  onClick={() => setResetModalUser(null)}
+                  className="px-3 py-1.5 border border-border rounded-lg text-muted-foreground hover:bg-muted text-xs font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isResettingPassword}
+                  className="px-4 py-1.5 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {isResettingPassword ? (
+                    <>
+                      <RefreshCw className="w-3 h-3 animate-spin" />
+                      <span>Saving...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Save className="w-3 h-3" />
+                      <span>Save New Password</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

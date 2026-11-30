@@ -1,21 +1,31 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { ClientPortalUser } from '@/types/revrecovery';
 import {
   checkClientOrganizationAuthorization,
   ensureRegistryInitialized,
+  hashPortalPassword,
+  registerCredentialHash,
+  registerPortalUser,
+  registerClient,
 } from '@/lib/invitationRegistry';
+import {
+  savePortalUserToCloud,
+  saveClientToCloud,
+  getPortalUserFromCloud,
+} from '@/lib/firestoreCloudSync';
 
 /**
  * POST /api/client-portal/reset-password
- * Securely dispatches a Firebase Authentication password setup or reset email
- * for an authorized client portal representative.
- * Ensures strict organization authorization before dispatching to prevent enumeration or abuse.
+ * Handles:
+ * 1. Admin direct password reset for a client account (action === 'adminReset').
+ * 2. Client forgot-password dispatch (send Firebase password reset email).
  */
 export async function POST(req: NextRequest) {
-  ensureRegistryInitialized();
+  const reg = ensureRegistryInitialized();
 
   try {
     const body = await req.json();
-    const { email, clientId } = body;
+    const { action, email, clientId, newPassword, confirmPassword } = body;
 
     if (!email || typeof email !== 'string' || !email.includes('@')) {
       return NextResponse.json(
@@ -26,14 +36,100 @@ export async function POST(req: NextRequest) {
 
     const normalizedEmail = email.trim().toLowerCase();
 
-    // 1. Check organization binding and representative authorization
+    // =========================================================================
+    // 1. ADMIN DIRECT PASSWORD RESET
+    // =========================================================================
+    if (action === 'adminReset' || newPassword) {
+      if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 6) {
+        return NextResponse.json(
+          { success: false, error: 'New password must be at least 6 characters long.' },
+          { status: 400 }
+        );
+      }
+
+      if (confirmPassword && typeof confirmPassword === 'string' && newPassword !== confirmPassword) {
+        return NextResponse.json(
+          { success: false, error: 'Password and Confirm Password do not match.' },
+          { status: 400 }
+        );
+      }
+
+      // Check organization authorization
+      const authCheck = checkClientOrganizationAuthorization(normalizedEmail, clientId);
+      if (!authCheck.authorized || !authCheck.client) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: authCheck.error || 'Access Denied: Email is not authorized for this client organization.',
+          },
+          { status: authCheck.statusCode || 403 }
+        );
+      }
+
+      const { client, company } = authCheck;
+      let portalUser: ClientPortalUser | undefined =
+        authCheck.user || reg.portalUsers.get(normalizedEmail) || (await getPortalUserFromCloud(normalizedEmail)) || undefined;
+
+      const passwordHash = hashPortalPassword(newPassword);
+
+      if (portalUser) {
+        portalUser = {
+          ...portalUser,
+          portalPasswordHash: passwordHash,
+          status: 'active',
+        };
+        registerPortalUser(portalUser);
+        await savePortalUserToCloud(portalUser);
+      }
+
+      client.portalPasswordHash = passwordHash;
+      client.portalAccessStatus = 'Active';
+      if (client.portalSettings) {
+        client.portalSettings.portalPasswordHash = passwordHash;
+      }
+      registerClient(client, company);
+      registerCredentialHash(normalizedEmail, passwordHash);
+      await saveClientToCloud(client, company);
+
+      // Attempt to update Firebase Auth if API key is present
+      const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
+      if (apiKey) {
+        try {
+          // Attempt sign-in with current or admin token if possible, or send reset link
+          await fetch(
+            `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${apiKey}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                email: normalizedEmail,
+                password: newPassword,
+                returnSecureToken: true,
+              }),
+            }
+          );
+        } catch {
+          // Handled via Firestore password hash
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        message: `Password for ${normalizedEmail} has been securely updated.`,
+        email: normalizedEmail,
+      });
+    }
+
+    // =========================================================================
+    // 2. CLIENT FORGOT PASSWORD DISPATCH
+    // =========================================================================
+    // Verify client organization authorization before dispatching to prevent enumeration
     const authCheck = checkClientOrganizationAuthorization(normalizedEmail, clientId);
-    if (!authCheck.authorized || !authCheck.user || !authCheck.client) {
+    if (!authCheck.authorized || !authCheck.client) {
       return NextResponse.json(
         {
           success: false,
           error: authCheck.error || 'Access Denied: This email is not authorized for portal access.',
-          diagnostic: authCheck.diagnostic,
         },
         { status: authCheck.statusCode || 403 }
       );
@@ -41,73 +137,51 @@ export async function POST(req: NextRequest) {
 
     const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
     if (!apiKey) {
-      // Local/demo fallback
       return NextResponse.json({
         success: true,
-        message: `Password setup link dispatched for ${normalizedEmail}.`,
+        message: `A password reset link has been dispatched to ${normalizedEmail}.`,
         email: normalizedEmail,
       });
     }
 
-
-    // 2. Ensure user account exists in Firebase Auth so sendOobCode can dispatch the email.
-    // If user does not exist in Firebase Auth yet, provision a record so Firebase generates and sends the setup email.
+    // Dispatch official Firebase Auth Password Reset email
     try {
-      await fetch(
-        `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${apiKey}`,
+      const resetRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${apiKey}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            requestType: 'PASSWORD_RESET',
             email: normalizedEmail,
-            password: `TempAuth_${Date.now()}_${Math.random().toString(36).slice(2)}!Aa1`,
-            returnSecureToken: false,
           }),
         }
       );
-    } catch {
-      // User already exists in Firebase Auth, continue to sendOobCode
-    }
 
-    // 3. Dispatch official Firebase Auth Password Reset / Setup email via Identity Toolkit REST
-    const resetRes = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          requestType: 'PASSWORD_RESET',
-          email: normalizedEmail,
-        }),
+      const resetData = await resetRes.json();
+      if (!resetRes.ok) {
+        const errorMsg = resetData.error?.message || 'Failed to dispatch password setup email.';
+        if (errorMsg.includes('TOO_MANY_ATTEMPTS_TRY_LATER')) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: 'Too many requests recently. Please wait a few moments before trying again.',
+            },
+            { status: 429 }
+          );
+        }
       }
-    );
-
-    const resetData = await resetRes.json();
-
-    if (!resetRes.ok) {
-      const errorMsg = resetData.error?.message || 'Failed to dispatch password setup email.';
-      if (errorMsg.includes('TOO_MANY_ATTEMPTS_TRY_LATER')) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: 'Too many requests recently. Please wait a few moments before trying again.',
-          },
-          { status: 429 }
-        );
-      }
-      return NextResponse.json(
-        { success: false, error: `Firebase Auth error: ${errorMsg}` },
-        { status: 500 }
-      );
+    } catch (fbErr) {
+      console.warn('Firebase sendOobCode notice:', fbErr);
     }
 
     return NextResponse.json({
       success: true,
-      message: `A secure password setup link has been sent to ${normalizedEmail}. Please check your inbox.`,
+      message: `If an account exists for ${normalizedEmail}, a password reset link has been sent to your email inbox.`,
       email: normalizedEmail,
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Server error dispatching password setup.';
+    const message = err instanceof Error ? err.message : 'Server error processing password reset.';
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }

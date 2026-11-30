@@ -132,7 +132,7 @@ export interface ClientDiscoveryQuestionnaire {
   constraintsAndRequirements: string;
 }
 
-export type PortalAccessStatus = 'Not Invited' | 'Invitation Pending' | 'Active' | 'Revoked';
+export type PortalAccessStatus = 'Not Invited' | 'Invitation Pending' | 'Active' | 'Revoked' | 'Disabled';
 
 export interface ClientOperationalMetrics {
   id: string;

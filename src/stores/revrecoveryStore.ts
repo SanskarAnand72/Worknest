@@ -155,6 +155,7 @@ interface RevRecoveryState {
   updateClientPortalUserRole: (id: string, role: ClientRole) => Promise<void>;
   updateClientPortalUser: (id: string, updates: Partial<ClientPortalUser>) => Promise<void>;
   revokeClientPortalUser: (id: string) => Promise<void>;
+  restoreClientPortalUser: (id: string) => Promise<void>;
   deleteClientPortalUser: (id: string) => Promise<void>;
   updateClientPortalSettings: (clientId: string, settings: Partial<ClientPortalSettings>) => Promise<void>;
   getClientPortalData: (clientId: string, dateFilter?: 'today' | 'week' | 'month' | 'quarter' | 'all') => {
@@ -1299,6 +1300,20 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       if (allRevokedOrEmpty) {
         await get().updateClient(user.clientId, { portalAccessStatus: 'Revoked' });
       }
+    }
+  },
+
+  restoreClientPortalUser: async (id) => {
+    const user = get().clientPortalUsers.find((u) => u.id === id);
+    const updated = get().clientPortalUsers.map((u) =>
+      u.id === id ? { ...u, status: 'active' as const } : u
+    );
+    set({ clientPortalUsers: updated });
+    const target = updated.find((u) => u.id === id);
+    if (target) await saveEntityToRevDB('clientPortalUsers', target);
+
+    if (user?.clientId) {
+      await get().updateClient(user.clientId, { portalAccessStatus: 'Active' });
     }
   },
 

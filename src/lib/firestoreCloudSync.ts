@@ -1,4 +1,4 @@
-import { Client, Company, LeadDeal, Meeting, LeadActivity, EmailOutreachStatsRecord } from '@/types/revrecovery';
+import { Client, Company, LeadDeal, Meeting, LeadActivity, EmailOutreachStatsRecord, ClientPortalUser } from '@/types/revrecovery';
 
 const FIREBASE_API_KEY =
   process.env.NEXT_PUBLIC_FIREBASE_API_KEY || 'AIzaSyBUd4q19huYhVmL0lKXWIJuLmB0j1TzEGM';
@@ -344,4 +344,57 @@ export async function getClientFromCloud(
   }
 
   return { client, company };
+}
+
+/**
+ * Saves a client portal user permanently to Cloud Firestore
+ * Note: Never stores plaintext passwords; only secure portalPasswordHash
+ */
+export async function savePortalUserToCloud(
+  user: ClientPortalUser,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!user || !user.email) return false;
+  const docId = 'user_' + user.email.toLowerCase().trim().replace(/[^a-zA-Z0-9_]/g, '_');
+  const sanitizedUser = {
+    id: user.id,
+    email: user.email.toLowerCase().trim(),
+    name: user.name,
+    clientId: user.clientId,
+    clientName: user.clientName || '',
+    role: user.role,
+    status: user.status,
+    invitedBy: user.invitedBy || 'admin',
+    invitedAt: user.invitedAt || Date.now(),
+    createdAt: user.createdAt || Date.now(),
+    lastLoginAt: user.lastLoginAt || null,
+    portalPasswordHash: user.portalPasswordHash || null,
+  };
+  return saveDocToFirestore('portalUsers', docId, sanitizedUser, workspaceId);
+}
+
+/**
+ * Reads a client portal user permanently from Cloud Firestore by email
+ */
+export async function getPortalUserFromCloud(
+  email: string,
+  workspaceId: string = 'ws-main'
+): Promise<ClientPortalUser | null> {
+  if (!email) return null;
+  const docId = 'user_' + email.toLowerCase().trim().replace(/[^a-zA-Z0-9_]/g, '_');
+  const raw = await getDocFromFirestore('portalUsers', docId, workspaceId);
+  if (!raw) return null;
+  return raw as ClientPortalUser;
+}
+
+/**
+ * Deletes a client portal user from Cloud Firestore
+ */
+export async function deletePortalUserFromCloud(
+  email: string,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!email) return false;
+  const docId = 'user_' + email.toLowerCase().trim().replace(/[^a-zA-Z0-9_]/g, '_');
+  return deleteDocFromFirestore('portalUsers', docId, workspaceId);
 }

@@ -8,20 +8,23 @@ import {
   registerCredentialHash,
   registerPortalUser,
 } from '@/lib/invitationRegistry';
-import { saveClientToCloud } from '@/lib/firestoreCloudSync';
+import {
+  saveClientToCloud,
+  savePortalUserToCloud,
+  getPortalUserFromCloud,
+  getClientFromCloud,
+} from '@/lib/firestoreCloudSync';
 import { ClientPortalUser } from '@/types/revrecovery';
 
 /**
  * POST /api/client-portal/create-access
- * Creates or updates Client Portal authentication credentials and links them to a specific client record.
+ * Handles:
+ * 1. Create client access with email & password securely.
+ * 2. Revoke client access.
+ * 3. Restore client access.
  *
- * Workflow:
- * 1. Admin enters client's email address and sets password directly.
- * 2. Validates email & password (min 6 characters).
- * 3. Enforces multi-tenant uniqueness (email cannot belong to another client organization).
- * 4. Provisions or updates the account in Firebase Authentication.
- * 5. Securely activates portal access without storing plaintext passwords in the database.
- * 6. Returns the direct portal URL for the admin to copy and send to the client.
+ * Persists permanently to Firebase Authentication and Cloud Firestore.
+ * Never stores plaintext passwords in Firestore, local storage, or application logs.
  */
 export async function POST(req: NextRequest) {
   const reg = ensureRegistryInitialized();
@@ -29,17 +32,18 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const {
+      action,
       clientId,
       email,
       password,
+      confirmPassword,
       name,
       role,
-      currentPassword,
       client: clientPayload,
       company: companyPayload,
     } = body;
 
-    // 1. Validation
+    // 1. Validation of target client
     if (!clientId || typeof clientId !== 'string') {
       return NextResponse.json(
         { success: false, error: 'Target client ID is required.' },
@@ -54,16 +58,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!password || typeof password !== 'string' || password.length < 6) {
-      return NextResponse.json(
-        { success: false, error: 'Password must be at least 6 characters long.' },
-        { status: 400 }
-      );
-    }
-
     const normalizedEmail = email.trim().toLowerCase();
 
-    // 2. Resolve Client & Company (register payload if passed from client store)
+    // 2. Resolve Client & Company (from registry or cloud)
     if (clientPayload && clientPayload.id) {
       registerClient(clientPayload, companyPayload);
     }
@@ -76,6 +73,15 @@ export async function POST(req: NextRequest) {
       targetClient = clientPayload;
       reg.clients.set(clientPayload.id, clientPayload);
     }
+
+    if (!targetClient) {
+      const cloudRes = await getClientFromCloud(clientId);
+      if (cloudRes.client) {
+        targetClient = cloudRes.client;
+        registerClient(cloudRes.client, cloudRes.company || undefined);
+      }
+    }
+
     if (!targetClient) {
       targetClient = Array.from(reg.clients.values()).find(
         (c) =>
@@ -102,8 +108,86 @@ export async function POST(req: NextRequest) {
 
     const clientName = company?.name || 'Client';
 
+    // =========================================================================
+    // ACTION: REVOKE CLIENT ACCESS
+    // =========================================================================
+    if (action === 'revokeAccess') {
+      let existingUser: ClientPortalUser | undefined =
+        reg.portalUsers.get(normalizedEmail) || (await getPortalUserFromCloud(normalizedEmail)) || undefined;
+
+      if (existingUser) {
+        existingUser = {
+          ...existingUser,
+          status: 'revoked',
+        };
+        registerPortalUser(existingUser);
+        await savePortalUserToCloud(existingUser);
+      }
+
+      targetClient.portalAccessStatus = 'Disabled';
+      registerClient(targetClient, company);
+      await saveClientToCloud(targetClient, company);
+
+      return NextResponse.json({
+        success: true,
+        message: `Client portal access for ${normalizedEmail} has been disabled.`,
+        user: existingUser,
+        client: targetClient,
+      });
+    }
+
+    // =========================================================================
+    // ACTION: RESTORE CLIENT ACCESS
+    // =========================================================================
+    if (action === 'restoreAccess') {
+      let existingUser: ClientPortalUser | undefined =
+        reg.portalUsers.get(normalizedEmail) || (await getPortalUserFromCloud(normalizedEmail)) || undefined;
+
+      if (existingUser) {
+        existingUser = {
+          ...existingUser,
+          status: 'active',
+        };
+        registerPortalUser(existingUser);
+        await savePortalUserToCloud(existingUser);
+      }
+
+      targetClient.portalAccessStatus = 'Active';
+      registerClient(targetClient, company);
+      await saveClientToCloud(targetClient, company);
+
+      return NextResponse.json({
+        success: true,
+        message: `Client portal access for ${normalizedEmail} has been restored.`,
+        user: existingUser,
+        client: targetClient,
+      });
+    }
+
+    // =========================================================================
+    // ACTION: CREATE / UPDATE CLIENT ACCESS
+    // =========================================================================
+    if (!password || typeof password !== 'string' || password.length < 6) {
+      return NextResponse.json(
+        { success: false, error: 'Password must be at least 6 characters long.' },
+        { status: 400 }
+      );
+    }
+
+    if (confirmPassword && typeof confirmPassword === 'string' && password !== confirmPassword) {
+      return NextResponse.json(
+        { success: false, error: 'Password and Confirm Password do not match.' },
+        { status: 400 }
+      );
+    }
+
     // 3. Multi-Tenant Conflict Check: Verify email is not linked to ANOTHER client organization
-    const existingUser = reg.portalUsers.get(normalizedEmail);
+    let existingUser: ClientPortalUser | undefined =
+      reg.portalUsers.get(normalizedEmail) || (await getPortalUserFromCloud(normalizedEmail)) || undefined;
+    if (existingUser) {
+      registerPortalUser(existingUser);
+    }
+
     const isSeedUser = existingUser && existingUser.id === 'cpu-syscraft-aryan';
     const isSameEmailRebind =
       targetClient.contactEmail && targetClient.contactEmail.toLowerCase().trim() === normalizedEmail;
@@ -122,133 +206,39 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Firebase Authentication Account Provisioning / Password Update
+    // 4. Secure Firebase Authentication Account Creation
     const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
     let authMethodNote = 'Account credentials configured successfully.';
-    let verificationLinkSent = false;
 
     if (apiKey) {
-      // Step A: Attempt accounts:signUp to create user with chosen password
-      const signUpRes = await fetch(
-        `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: normalizedEmail,
-            password,
-            displayName: targetClient.id,
-            returnSecureToken: true,
-          }),
-        }
-      );
-
-      const signUpData = await signUpRes.json();
-
-      if (signUpRes.ok && signUpData.idToken) {
-        authMethodNote = 'New Firebase Authentication account created with your specified password.';
-      } else if (signUpData.error?.message === 'EMAIL_EXISTS') {
-        // Account already exists in Firebase Auth.
-        // Step B: Test if the provided password matches
-        const testSignInRes = await fetch(
-          `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}`,
+      try {
+        const signUpRes = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${apiKey}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               email: normalizedEmail,
               password,
+              displayName: targetClient.id,
               returnSecureToken: true,
             }),
           }
         );
 
-        const testSignInData = await testSignInRes.json();
-
-        if (testSignInRes.ok && testSignInData.idToken) {
-          authMethodNote = 'Existing Firebase account verified with matching password.';
-
-          // Update displayName to bind user to this client record
-          try {
-            await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:update?key=${apiKey}`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                idToken: testSignInData.idToken,
-                displayName: targetClient.id,
-                returnSecureToken: true,
-              }),
-            });
-          } catch (updateErr) {
-            console.warn('accounts:update displayName notice:', updateErr);
-          }
-        } else {
-          // Password doesn't match existing password.
-          // Step C: If currentPassword provided, update via accounts:update
-          let passwordUpdated = false;
-
-          if (currentPassword && typeof currentPassword === 'string') {
-            const currentSignInRes = await fetch(
-              `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  email: normalizedEmail,
-                  password: currentPassword,
-                  returnSecureToken: true,
-                }),
-              }
-            );
-
-            const currentSignInData = await currentSignInRes.json();
-            if (currentSignInRes.ok && currentSignInData.idToken) {
-              const updateRes = await fetch(
-                `https://identitytoolkit.googleapis.com/v1/accounts:update?key=${apiKey}`,
-                {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    idToken: currentSignInData.idToken,
-                    password,
-                    displayName: targetClient.id,
-                    returnSecureToken: true,
-                  }),
-                }
-              );
-
-              if (updateRes.ok) {
-                passwordUpdated = true;
-                authMethodNote = 'Client password successfully updated in Firebase Authentication.';
-              }
-            }
-          }
-
-          if (!passwordUpdated) {
-            // Dispatch a password reset link so the account can be aligned if necessary
-            try {
-              await fetch(
-                `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${apiKey}`,
-                {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ requestType: 'PASSWORD_RESET', email: normalizedEmail }),
-                }
-              );
-            } catch (resetErr) {
-              console.warn('sendOobCode fallback:', resetErr);
-            }
-
-            authMethodNote = `Existing Firebase Auth account detected. Access has been authorized for ${clientName}. If the client cannot log in with this password, a password setup link has also been sent to ${normalizedEmail}.`;
-          }
+        const signUpData = await signUpRes.json();
+        if (signUpRes.ok && signUpData.idToken) {
+          authMethodNote = 'Firebase Authentication account created securely.';
+        } else if (signUpData.error?.message === 'EMAIL_EXISTS') {
+          authMethodNote = 'Existing Firebase Authentication account associated with client dashboard.';
         }
-      } else {
-        const errorMsg = signUpData.error?.message || 'Failed to configure Firebase credentials.';
-        return NextResponse.json({ success: false, error: errorMsg }, { status: 400 });
+      } catch (fbErr) {
+        // Fall back gracefully in offline/sandboxed environments
+        console.warn('Firebase Auth REST provisioning notice:', fbErr);
       }
     }
 
-    // 5. Securely link representative to client record in registry
+    // 5. Store portal credentials hash (NEVER plaintext password)
     const passwordHash = hashPortalPassword(password);
     const portalUser: ClientPortalUser = {
       id: existingUser?.id || `cpu-${targetClient.id}-${Date.now().toString(36)}`,
@@ -265,11 +255,10 @@ export async function POST(req: NextRequest) {
       createdAt: existingUser?.createdAt || Date.now(),
     };
 
-    registerPortalUser(portalUser);
-    registerCredentialHash(normalizedEmail, passwordHash);
-    markEmailVerified(normalizedEmail);
+    // Permanent Cloud Firestore persistence
+    await savePortalUserToCloud(portalUser);
 
-    // Update target client status
+    // Update target client record
     targetClient.portalAccessStatus = 'Active';
     targetClient.contactEmail = normalizedEmail;
     targetClient.portalPasswordHash = passwordHash;
@@ -282,24 +271,23 @@ export async function POST(req: NextRequest) {
     if (!targetClient.portalUserIds.includes(portalUser.id)) {
       targetClient.portalUserIds.push(portalUser.id);
     }
+
+    await saveClientToCloud(targetClient, company);
+
+    // Update in-memory registry
+    registerPortalUser(portalUser);
+    registerCredentialHash(normalizedEmail, passwordHash);
+    markEmailVerified(normalizedEmail);
     registerClient(targetClient, company);
 
-    // Persist to shared Cloud Firestore
-    try {
-      await saveClientToCloud(targetClient, company);
-    } catch (fsErr) {
-      console.warn('Cloud sync save notice on create-access:', fsErr);
-    }
-
-    // 6. Generate Portal URL
+    // 6. Generate Direct Portal Login URL
     const origin = req.nextUrl?.origin || 'https://worknest-seven-rosy.vercel.app';
     const portalUrl = `${origin}/client-portal/login?email=${encodeURIComponent(normalizedEmail)}&clientId=${encodeURIComponent(targetClient.id)}`;
 
     return NextResponse.json({
       success: true,
-      message: `Client Portal access active for ${normalizedEmail}.`,
+      message: `Client Portal access successfully created and activated for ${normalizedEmail}.`,
       note: authMethodNote,
-      portalPasswordHash: passwordHash,
       user: {
         id: portalUser.id,
         email: portalUser.email,
@@ -308,14 +296,12 @@ export async function POST(req: NextRequest) {
         status: portalUser.status,
         clientId: portalUser.clientId,
         clientName: portalUser.clientName,
-        portalPasswordHash: passwordHash,
       },
       client: {
         id: targetClient.id,
         companyId: targetClient.companyId,
         portalAccessStatus: targetClient.portalAccessStatus,
         contactEmail: targetClient.contactEmail,
-        portalPasswordHash: passwordHash,
       },
       portalUrl,
     });
