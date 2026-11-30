@@ -1,4 +1,4 @@
-import { Client, Company, LeadDeal, Meeting, LeadActivity, EmailOutreachStatsRecord, ClientPortalUser } from '@/types/revrecovery';
+import { Client, Company, LeadDeal, Meeting, LeadActivity, EmailOutreachStatsRecord, ClientPortalUser, ClientDirectAccessLink } from '@/types/revrecovery';
 
 // Safe server-side Node module accessor (prevents webpack browser bundling errors)
 function getNodeFs() {
@@ -43,6 +43,7 @@ export interface PersistentAuthStore {
   clients: Record<string, Client>;
   companies: Record<string, Company>;
   mappings: Record<string, ClientAuthMapping>;
+  directLinks: Record<string, ClientDirectAccessLink>;
 }
 
 let memoryStoreCache: PersistentAuthStore | null = null;
@@ -62,13 +63,13 @@ function getTmpFilePath(): string {
     if (osMod && p && osMod.tmpdir) {
       return p.join(osMod.tmpdir(), 'client_auth_store.json');
     }
-  } catch (e) {}
+  } catch (e) { }
   return '/tmp/client_auth_store.json';
 }
 
 export function loadPersistentStore(): PersistentAuthStore {
   if (memoryStoreCache) return memoryStoreCache;
-  let data: PersistentAuthStore = { users: {}, clients: {}, companies: {}, mappings: {} };
+  let data: PersistentAuthStore = { users: {}, clients: {}, companies: {}, mappings: {}, directLinks: {} };
 
   try {
     const fsMod = getNodeFs();
@@ -119,7 +120,7 @@ export function savePersistentStore(store: PersistentAuthStore): void {
       if (tmpPath !== '/tmp/client_auth_store.json') {
         try {
           fsMod.writeFileSync('/tmp/client_auth_store.json', json, 'utf8');
-        } catch (e) {}
+        } catch (e) { }
       }
 
       // Attempt write to project src/data
@@ -791,4 +792,199 @@ export async function deletePortalUserFromCloud(
 
   await deleteDocFromFirestore('clientPortalUsers', docId, workspaceId);
   return deleteDocFromFirestore('portalUsers', docId, workspaceId);
+}
+
+/**
+ * Saves a direct access link to Cloud Firestore and persistent store
+ */
+export async function saveDirectLinkToCloud(
+  link: ClientDirectAccessLink,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!link || !link.tokenHash || !link.clientId) return false;
+
+  // 1. Immediately persist to resilient local auth store
+  try {
+    const store = loadPersistentStore();
+    if (!store.directLinks) store.directLinks = {};
+    store.directLinks[link.tokenHash] = link;
+    if (store.clients[link.clientId]) {
+      store.clients[link.clientId].directAccessLink = link;
+    }
+    savePersistentStore(store);
+  } catch (storeErr) {
+    console.warn('Persistent store directLink notice:', storeErr);
+  }
+
+  // 2. Persist to Cloud Firestore under clientDirectLinks/{tokenHash}
+  let saved = await saveDocToFirestore('clientDirectLinks', link.tokenHash, link, workspaceId);
+
+  // 3. Update client record with directAccessLink in Firestore
+  try {
+    const { client } = await getClientFromCloud(link.clientId, workspaceId);
+    if (client) {
+      client.directAccessLink = link;
+      await saveClientToCloud(client, undefined, workspaceId);
+    }
+  } catch (e) {}
+
+  return saved;
+}
+
+/**
+ * Reads a direct access link by token hash from Cloud Firestore or persistent store
+ */
+export async function getDirectLinkFromCloudByHash(
+  tokenHash: string,
+  workspaceId: string = 'ws-main'
+): Promise<ClientDirectAccessLink | null> {
+  if (!tokenHash) return null;
+  const trimmed = tokenHash.trim();
+
+  // 1. Check Cloud Firestore clientDirectLinks
+  try {
+    const rawLink = await getDocFromFirestore('clientDirectLinks', trimmed, workspaceId);
+    if (rawLink) return rawLink as ClientDirectAccessLink;
+  } catch (e) {}
+
+  // 2. Fall back to resilient persistent store
+  const store = loadPersistentStore();
+  if (store.directLinks && store.directLinks[trimmed]) {
+    return store.directLinks[trimmed];
+  }
+
+  // Check if any client has this directAccessLink
+  for (const c of Object.values(store.clients)) {
+    if (c.directAccessLink && c.directAccessLink.tokenHash === trimmed) {
+      return c.directAccessLink;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Reads the direct access link for a specific client
+ */
+export async function getDirectLinkFromCloudByClient(
+  clientId: string,
+  workspaceId: string = 'ws-main'
+): Promise<ClientDirectAccessLink | null> {
+  if (!clientId) return null;
+
+  // 1. Check client record from cloud
+  try {
+    const { client } = await getClientFromCloud(clientId, workspaceId);
+    if (client?.directAccessLink) {
+      return client.directAccessLink;
+    }
+  } catch (e) {}
+
+  // 2. Fall back to persistent store
+  const store = loadPersistentStore();
+  if (store.clients[clientId]?.directAccessLink) {
+    return store.clients[clientId].directAccessLink;
+  }
+
+  if (store.directLinks) {
+    const found = Object.values(store.directLinks).find((l) => l.clientId === clientId && l.status !== 'revoked');
+    if (found) return found;
+  }
+
+  return null;
+}
+
+/**
+ * Revokes a direct access link in Cloud Firestore and persistent store
+ */
+export async function revokeDirectLinkInCloud(
+  clientId: string,
+  tokenHash?: string,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!clientId) return false;
+
+  try {
+    const store = loadPersistentStore();
+    if (store.clients[clientId]?.directAccessLink) {
+      store.clients[clientId].directAccessLink!.status = 'revoked';
+      store.clients[clientId].directAccessLink!.revokedAt = Date.now();
+    }
+    if (store.directLinks) {
+      for (const [hash, l] of Object.entries(store.directLinks)) {
+        if (l.clientId === clientId || (tokenHash && hash === tokenHash)) {
+          l.status = 'revoked';
+          l.revokedAt = Date.now();
+        }
+      }
+    }
+    savePersistentStore(store);
+  } catch (e) {}
+
+  if (tokenHash) {
+    await saveDocToFirestore(
+      'clientDirectLinks',
+      tokenHash,
+      {
+        status: 'revoked',
+        revokedAt: Date.now(),
+        clientId,
+      },
+      workspaceId
+    );
+  }
+
+  try {
+    const { client } = await getClientFromCloud(clientId, workspaceId);
+    if (client && client.directAccessLink) {
+      client.directAccessLink.status = 'revoked';
+      client.directAccessLink.revokedAt = Date.now();
+      await saveClientToCloud(client, undefined, workspaceId);
+    }
+  } catch (e) {}
+
+  return true;
+}
+
+/**
+ * Updates expiry for a direct access link
+ */
+export async function updateDirectLinkExpiryInCloud(
+  clientId: string,
+  expiresAt: number | null,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!clientId) return false;
+
+  try {
+    const store = loadPersistentStore();
+    if (store.clients[clientId]?.directAccessLink) {
+      store.clients[clientId].directAccessLink!.expiresAt = expiresAt;
+      store.clients[clientId].directAccessLink!.status =
+        expiresAt && Date.now() > expiresAt ? 'expired' : 'active';
+    }
+    if (store.directLinks) {
+      for (const l of Object.values(store.directLinks)) {
+        if (l.clientId === clientId && l.status !== 'revoked') {
+          l.expiresAt = expiresAt;
+          l.status = expiresAt && Date.now() > expiresAt ? 'expired' : 'active';
+        }
+      }
+    }
+    savePersistentStore(store);
+  } catch (e) {}
+
+  try {
+    const { client } = await getClientFromCloud(clientId, workspaceId);
+    if (client && client.directAccessLink) {
+      client.directAccessLink.expiresAt = expiresAt;
+      client.directAccessLink.status = expiresAt && Date.now() > expiresAt ? 'expired' : 'active';
+      await saveClientToCloud(client, undefined, workspaceId);
+      if (client.directAccessLink.tokenHash) {
+        await saveDocToFirestore('clientDirectLinks', client.directAccessLink.tokenHash, client.directAccessLink, workspaceId);
+      }
+    }
+  } catch (e) {}
+
+  return true;
 }

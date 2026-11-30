@@ -65,42 +65,88 @@ export default function ClientPortalDashboardPage() {
     }
     sessionCheckDoneRef.current = true;
 
-    let restored = false;
-    if (typeof window !== 'undefined') {
+    // Direct Access Link Token Evaluation
+    const checkDirectLinkToken = async () => {
+      if (typeof window === 'undefined') return false;
+      const params = new URLSearchParams(window.location.search);
+      const token = params.get('token') || params.get('accessToken');
+      if (!token) return false;
+
       try {
-        const raw = localStorage.getItem('revrecovery_portal_session');
-        if (raw) {
-          const session = JSON.parse(raw);
-          if (session?.clientId && session?.user) {
-            if (session.user.status === 'revoked') {
-              localStorage.removeItem('revrecovery_portal_session');
-              setPageState('access_denied');
-              setErrorMessage('Access Revoked: Portal access has been revoked by your account administrator.');
-              setTimeout(() => router.push('/client-portal/login'), 2000);
+        const res = await fetch('/api/client-portal/direct-access', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        const data = await res.json();
+        if (data.success && data.clientId && data.client && data.company) {
+          const sessionPayload = {
+            clientId: data.clientId,
+            client: data.client,
+            company: data.company,
+            user: data.user,
+            timestamp: Date.now(),
+          };
+          localStorage.setItem('revrecovery_portal_session', JSON.stringify(sessionPayload));
+          hydrateClientPortalSession(sessionPayload);
+          // Clean URL query parameters to protect token from history or copy-paste leakage
+          if (window.history && window.history.replaceState) {
+            window.history.replaceState({}, '', window.location.pathname);
+          }
+          setPageState('ready');
+          return true;
+        } else {
+          setPageState('access_denied');
+          setErrorMessage(data.error || 'Access Denied: Invalid private access link.');
+          return true;
+        }
+      } catch (err) {
+        setPageState('access_denied');
+        setErrorMessage('Connection error validating private access link. Please try again.');
+        return true;
+      }
+    };
+
+    checkDirectLinkToken().then((handled) => {
+      if (handled) return;
+
+      let restored = false;
+      if (typeof window !== 'undefined') {
+        try {
+          const raw = localStorage.getItem('revrecovery_portal_session');
+          if (raw) {
+            const session = JSON.parse(raw);
+            if (session?.clientId && session?.user) {
+              if (session.user.status === 'revoked') {
+                localStorage.removeItem('revrecovery_portal_session');
+                setPageState('access_denied');
+                setErrorMessage('Access Revoked: Portal access has been revoked by your account administrator.');
+                setTimeout(() => router.push('/client-portal/login'), 2000);
+                return;
+              }
+              hydrateClientPortalSession(session);
+              restored = true;
+              setPageState('ready');
               return;
             }
-            hydrateClientPortalSession(session);
-            restored = true;
-            setPageState('ready');
-            return;
           }
+        } catch (e) {
+          console.warn('Notice reading local session:', e);
         }
-      } catch (e) {
-        console.warn('Notice reading local session:', e);
       }
-    }
 
-    if (portalClientId || portalClientUser) {
-      if (portalClientUser?.status === 'revoked') {
-        setPageState('access_denied');
-        setErrorMessage('Access Revoked: Portal access has been revoked by your account administrator.');
-        setTimeout(() => router.push('/client-portal/login'), 2000);
-        return;
+      if (portalClientId || portalClientUser) {
+        if (portalClientUser?.status === 'revoked') {
+          setPageState('access_denied');
+          setErrorMessage('Access Revoked: Portal access has been revoked by your account administrator.');
+          setTimeout(() => router.push('/client-portal/login'), 2000);
+          return;
+        }
+        setPageState('ready');
+      } else if (!restored) {
+        router.push('/client-portal/login');
       }
-      setPageState('ready');
-    } else if (!restored) {
-      router.push('/client-portal/login');
-    }
+    });
   }, [pageState, isRevInitialized, portalClientId, portalClientUser, router, hydrateClientPortalSession]);
 
   if (pageState === 'auth_initializing' || pageState === 'auth_loading' || !isRevInitialized || !isWorkspaceInitialized) {

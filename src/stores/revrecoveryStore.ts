@@ -33,6 +33,7 @@ import {
   PortalAccessStatus,
   EmailOutreachStatsRecord,
   EmailOutreachMetricsSummary,
+  ClientDirectAccessLink,
 } from '@/types/revrecovery';
 import {
   fetchRevRecoveryData,
@@ -159,6 +160,10 @@ interface RevRecoveryState {
   restoreClientPortalUser: (id: string) => Promise<void>;
   deleteClientPortalUser: (id: string) => Promise<void>;
   updateClientPortalSettings: (clientId: string, settings: Partial<ClientPortalSettings>) => Promise<void>;
+  generateClientDirectLink: (clientId: string, expiryDays?: number | null) => Promise<ClientDirectAccessLink>;
+  regenerateClientDirectLink: (clientId: string, expiryDays?: number | null) => Promise<ClientDirectAccessLink>;
+  revokeClientDirectLink: (clientId: string) => Promise<void>;
+  configureClientDirectLinkExpiry: (clientId: string, expiryDays: number | null) => Promise<number | null>;
   getClientPortalData: (clientId: string, dateFilter?: 'today' | 'week' | 'month' | 'quarter' | 'all') => {
     client: Client | null;
     company: Company | null;
@@ -516,8 +521,17 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       const baseUrl = typeof window !== 'undefined' && window.location?.origin
         ? window.location.origin
         : 'http://localhost:3000';
-      const url = `${baseUrl}/api/client-portal/sync?clientId=${encodeURIComponent(clientId)}${email ? `&email=${encodeURIComponent(email)}` : ''}`;
+      const currentUser = get().portalClientUser || undefined;
+      let url = `${baseUrl}/api/client-portal/sync?clientId=${encodeURIComponent(clientId)}`;
+      if (currentUser?.directLinkTokenHash) {
+        url += `&tokenHash=${encodeURIComponent(currentUser.directLinkTokenHash)}`;
+      } else if (email) {
+        url += `&email=${encodeURIComponent(email)}`;
+      }
       const res = await fetch(url);
+      if (res.status === 403) {
+        return { user: { status: 'revoked' } };
+      }
       if (res.ok) {
         const data = await res.json();
         if (data.success && data.client) {
@@ -1412,6 +1426,100 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     };
 
     await get().updateClient(clientId, { portalSettings: updatedSettings });
+  },
+
+  generateClientDirectLink: async (clientId: string, expiryDays: number | null = 30) => {
+    const isBrowser = typeof window !== 'undefined';
+    const baseUrl = isBrowser && window.location?.origin ? window.location.origin : 'http://localhost:3000';
+    const res = await fetch(`${baseUrl}/api/client-portal/direct-link`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'generate', clientId, expiryDays }),
+    });
+    const data = await res.json();
+    if (!data.success || !data.link) {
+      throw new Error(data.error || 'Failed to generate direct access link.');
+    }
+    const client = get().clients.find((c) => c.id === clientId);
+    if (client) {
+      const updatedClient = { ...client, directAccessLink: data.link, portalAccessStatus: 'Active' as PortalAccessStatus };
+      const updatedClients = get().clients.map((c) => (c.id === clientId ? updatedClient : c));
+      set({ clients: updatedClients });
+      await saveEntityToRevDB('clients', updatedClient);
+    }
+    return data.link;
+  },
+
+  regenerateClientDirectLink: async (clientId: string, expiryDays: number | null = 30) => {
+    const isBrowser = typeof window !== 'undefined';
+    const baseUrl = isBrowser && window.location?.origin ? window.location.origin : 'http://localhost:3000';
+    const res = await fetch(`${baseUrl}/api/client-portal/direct-link`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'regenerate', clientId, expiryDays }),
+    });
+    const data = await res.json();
+    if (!data.success || !data.link) {
+      throw new Error(data.error || 'Failed to regenerate direct access link.');
+    }
+    const client = get().clients.find((c) => c.id === clientId);
+    if (client) {
+      const updatedClient = { ...client, directAccessLink: data.link, portalAccessStatus: 'Active' as PortalAccessStatus };
+      const updatedClients = get().clients.map((c) => (c.id === clientId ? updatedClient : c));
+      set({ clients: updatedClients });
+      await saveEntityToRevDB('clients', updatedClient);
+    }
+    return data.link;
+  },
+
+  revokeClientDirectLink: async (clientId: string) => {
+    const isBrowser = typeof window !== 'undefined';
+    const baseUrl = isBrowser && window.location?.origin ? window.location.origin : 'http://localhost:3000';
+    const res = await fetch(`${baseUrl}/api/client-portal/direct-link`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'revoke', clientId }),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Failed to revoke direct access link.');
+    }
+    const client = get().clients.find((c) => c.id === clientId);
+    if (client && client.directAccessLink) {
+      const updatedLink = { ...client.directAccessLink, status: 'revoked' as const, revokedAt: Date.now() };
+      const updatedClient = { ...client, directAccessLink: updatedLink };
+      const updatedClients = get().clients.map((c) => (c.id === clientId ? updatedClient : c));
+      set({ clients: updatedClients });
+      await saveEntityToRevDB('clients', updatedClient);
+    }
+  },
+
+  configureClientDirectLinkExpiry: async (clientId: string, expiryDays: number | null) => {
+    const isBrowser = typeof window !== 'undefined';
+    const baseUrl = isBrowser && window.location?.origin ? window.location.origin : 'http://localhost:3000';
+    const res = await fetch(`${baseUrl}/api/client-portal/direct-link`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'configureExpiry', clientId, expiryDays }),
+    });
+    const data = await res.json();
+    if (!data.success) {
+      throw new Error(data.error || 'Failed to update direct link expiry.');
+    }
+    const expiresAt = data.expiresAt;
+    const client = get().clients.find((c) => c.id === clientId);
+    if (client && client.directAccessLink) {
+      const updatedLink = {
+        ...client.directAccessLink,
+        expiresAt,
+        status: expiresAt && Date.now() > expiresAt ? ('expired' as const) : ('active' as const),
+      };
+      const updatedClient = { ...client, directAccessLink: updatedLink };
+      const updatedClients = get().clients.map((c) => (c.id === clientId ? updatedClient : c));
+      set({ clients: updatedClients });
+      await saveEntityToRevDB('clients', updatedClient);
+    }
+    return expiresAt;
   },
 
   getClientPortalData: (clientId, dateFilter = 'all') => {

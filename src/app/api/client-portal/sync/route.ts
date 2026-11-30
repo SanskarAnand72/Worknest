@@ -54,6 +54,8 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const clientId = searchParams.get('clientId');
     const email = searchParams.get('email') || searchParams.get('userEmail');
+    const directToken = searchParams.get('token') || searchParams.get('directToken');
+    const directTokenHash = searchParams.get('tokenHash');
 
     if (!clientId) {
       return NextResponse.json(
@@ -64,8 +66,44 @@ export async function GET(req: NextRequest) {
 
     const reg = ensureRegistryInitialized();
 
-    // Multi-tenant check: if an email is provided, ensure user is authorized for requested clientId
-    if (email) {
+    // Direct Access Link Validation
+    if (directToken || directTokenHash) {
+      const crypto = await import('crypto');
+      const hash = directTokenHash || crypto.createHash('sha256').update(directToken!.trim()).digest('hex');
+      const { getDirectLinkFromCloudByHash } = await import('@/lib/firestoreCloudSync');
+      const link = await getDirectLinkFromCloudByHash(hash);
+
+      if (!link || link.clientId.toLowerCase().trim() !== clientId.toLowerCase().trim()) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Access Denied: Invalid private access link for this client organization.',
+          },
+          { status: 403 }
+        );
+      }
+
+      if (link.status === 'revoked') {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Access Revoked: The private access link has been revoked by your account administrator.',
+          },
+          { status: 403 }
+        );
+      }
+
+      if (link.expiresAt !== null && typeof link.expiresAt === 'number' && Date.now() > link.expiresAt) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Access Expired: The private access link has expired.',
+          },
+          { status: 403 }
+        );
+      }
+    } else if (email) {
+      // Multi-tenant check: if an email is provided and not a direct link, ensure user is authorized for requested clientId
       const normalizedEmail = email.trim().toLowerCase();
       if (!reg.portalUsers.has(normalizedEmail)) {
         const { getPortalUserFromCloud } = await import('@/lib/firestoreCloudSync');

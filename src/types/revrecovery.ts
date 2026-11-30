@@ -217,6 +217,22 @@ export interface ClientPortalSettings {
 
 export type ClientRole = 'client_guest' | 'client_admin';
 
+export interface ClientDirectAccessLink {
+  id: string;
+  clientId: string;
+  companyId: string;
+  tokenHash: string;
+  tokenPrefix: string;
+  rawToken?: string;
+  url: string;
+  status: 'active' | 'revoked' | 'expired';
+  expiresAt: number | null; // epoch timestamp in ms, or null for Never
+  createdAt: number;
+  lastUsedAt?: number;
+  revokedAt?: number;
+  createdByName?: string;
+}
+
 export interface ClientPortalUser {
   id: string;
   email: string;
@@ -231,6 +247,8 @@ export interface ClientPortalUser {
   portalPasswordHash?: string;
   firebaseUid?: string;
   workspaceId?: string;
+  accessType?: 'password' | 'direct_link';
+  directLinkTokenHash?: string;
   createdAt: number;
 }
 
@@ -257,6 +275,7 @@ export interface Client {
   portalSettings?: ClientPortalSettings;
   portalPasswordHash?: string;
   portalUserIds?: string[];
+  directAccessLink?: ClientDirectAccessLink;
   archived?: boolean;
   createdAt: number;
   updatedAt: number;

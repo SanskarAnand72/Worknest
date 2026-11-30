@@ -42,6 +42,7 @@ import {
   Key,
   EyeOff,
   X,
+  Link2,
 } from 'lucide-react';
 import {
   Client,
@@ -117,6 +118,10 @@ export const ClientsView: React.FC = () => {
     deleteActivity,
     getClientPortalData,
     getEmailOutreachSummary,
+    generateClientDirectLink,
+    regenerateClientDirectLink,
+    revokeClientDirectLink,
+    configureClientDirectLinkExpiry,
   } = useRevRecoveryStore();
 
   const [activeTab, setActiveTab] = useState<ClientDetailTab>('overview');
@@ -173,6 +178,11 @@ export const ClientsView: React.FC = () => {
   const [copiedCredentials, setCopiedCredentials] = useState(false);
   const [portalActionError, setPortalActionError] = useState<string | null>(null);
   const [portalActionSuccess, setPortalActionSuccess] = useState<string | null>(null);
+
+  // Direct Link Access State
+  const [isGeneratingDirectLink, setIsGeneratingDirectLink] = useState(false);
+  const [directLinkExpiryDays, setDirectLinkExpiryDays] = useState<number | null>(30);
+  const [copiedDirectLink, setCopiedDirectLink] = useState(false);
 
   // Reset Password Modal State
   const [resetModalUser, setResetModalUser] = useState<ClientPortalUser | null>(null);
@@ -528,6 +538,86 @@ export const ClientsView: React.FC = () => {
     navigator.clipboard.writeText(loginUrl);
     setCopiedLoginLink(true);
     setTimeout(() => setCopiedLoginLink(false), 3000);
+  };
+
+  // Direct Link Handlers
+  const handleGenerateDirectLink = async (days?: number | null) => {
+    if (!activeClient) return;
+    setIsGeneratingDirectLink(true);
+    setPortalActionError(null);
+    try {
+      const expiry = days !== undefined ? days : directLinkExpiryDays;
+      const link = await generateClientDirectLink(activeClient.id, expiry);
+      setPortalActionSuccess(
+        `Private access link generated for ${activeCompany?.name || 'client'}! Client can open this link to access their dashboard directly.`
+      );
+      if (link.url) {
+        navigator.clipboard.writeText(link.url);
+        setCopiedDirectLink(true);
+        setTimeout(() => setCopiedDirectLink(false), 3000);
+      }
+    } catch (err: any) {
+      setPortalActionError(err.message || 'Failed to generate direct access link.');
+    } finally {
+      setIsGeneratingDirectLink(false);
+    }
+  };
+
+  const handleRegenerateDirectLink = async () => {
+    if (!activeClient) return;
+    if (typeof window !== 'undefined' && !window.confirm('Regenerating will immediately revoke the existing link. Are you sure you want to generate a new private link?')) {
+      return;
+    }
+    setIsGeneratingDirectLink(true);
+    setPortalActionError(null);
+    try {
+      const link = await regenerateClientDirectLink(activeClient.id, directLinkExpiryDays);
+      setPortalActionSuccess(
+        `New private access link generated! Previous link has been revoked.`
+      );
+      if (link.url) {
+        navigator.clipboard.writeText(link.url);
+        setCopiedDirectLink(true);
+        setTimeout(() => setCopiedDirectLink(false), 3000);
+      }
+    } catch (err: any) {
+      setPortalActionError(err.message || 'Failed to regenerate direct access link.');
+    } finally {
+      setIsGeneratingDirectLink(false);
+    }
+  };
+
+  const handleRevokeDirectLink = async () => {
+    if (!activeClient) return;
+    if (typeof window !== 'undefined' && !window.confirm('Are you sure you want to revoke this client\'s private access link? Anyone using it will immediately be denied access.')) {
+      return;
+    }
+    try {
+      await revokeClientDirectLink(activeClient.id);
+      setPortalActionSuccess('Private access link has been revoked.');
+    } catch (err: any) {
+      setPortalActionError(err.message || 'Failed to revoke direct access link.');
+    }
+  };
+
+  const handleConfigureExpiry = async (days: number | null) => {
+    if (!activeClient) return;
+    setDirectLinkExpiryDays(days);
+    try {
+      await configureClientDirectLinkExpiry(activeClient.id, days);
+      setPortalActionSuccess(
+        days === null ? 'Link configured to never expire.' : `Link expiry updated to ${days} days.`
+      );
+    } catch (err: any) {
+      setPortalActionError(err.message || 'Failed to update link expiry.');
+    }
+  };
+
+  const handleCopyDirectLink = (url: string) => {
+    if (!url) return;
+    navigator.clipboard.writeText(url);
+    setCopiedDirectLink(true);
+    setTimeout(() => setCopiedDirectLink(false), 2500);
   };
 
   // Copy full credentials message
@@ -1472,16 +1562,210 @@ Log in directly with these credentials to view your performance dashboard.`;
                     </div>
                   )}
 
-                  {/* Section 1: Simple Create Client Access Form */}
+                  {/* Section 1: Simple & Secure Direct-Link Access (Private Dashboard URL) */}
+                  {(() => {
+                    const activeDirectLink = activeClient?.directAccessLink;
+                    const directLinkStatus = activeDirectLink
+                      ? activeDirectLink.status === 'revoked'
+                        ? 'revoked'
+                        : activeDirectLink.expiresAt && Date.now() > activeDirectLink.expiresAt
+                        ? 'expired'
+                        : 'active'
+                      : 'none';
+
+                    return (
+                      <div className="p-5 rounded-xl border border-sky-500/30 bg-sky-500/5 space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border/60 pb-3">
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <Link2 className="w-4 h-4 text-sky-500" />
+                              <h4 className="text-xs font-bold uppercase tracking-wider text-foreground">
+                                Direct-Link Access (Private Dashboard URL)
+                              </h4>
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                                  directLinkStatus === 'active'
+                                    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                                    : directLinkStatus === 'revoked'
+                                    ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                                    : directLinkStatus === 'expired'
+                                    ? 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                                    : 'bg-muted text-muted-foreground border-border'
+                                }`}
+                              >
+                                {directLinkStatus === 'active'
+                                  ? 'Active Link'
+                                  : directLinkStatus === 'revoked'
+                                  ? 'Revoked'
+                                  : directLinkStatus === 'expired'
+                                  ? 'Expired'
+                                  : 'Not Generated'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-muted-foreground mt-0.5">
+                              Generate a unique, private dashboard URL for {activeCompany?.name || 'this client'}. The client opens their read-only dashboard directly without entering an email or password.
+                            </p>
+                          </div>
+
+                          {/* Expiry Selector */}
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="text-[10px] text-muted-foreground font-medium">Link Expiry:</span>
+                            <select
+                              value={directLinkExpiryDays === null ? 'never' : String(directLinkExpiryDays)}
+                              onChange={(e) => {
+                                const val = e.target.value === 'never' ? null : Number(e.target.value);
+                                if (activeClient?.directAccessLink?.status === 'active') {
+                                  handleConfigureExpiry(val);
+                                } else {
+                                  setDirectLinkExpiryDays(val);
+                                }
+                              }}
+                              className="px-2.5 py-1 bg-background border border-border rounded-lg text-foreground text-xs font-medium focus:outline-none focus:ring-1 focus:ring-sky-500"
+                            >
+                              <option value="7">7 Days</option>
+                              <option value="30">30 Days (Recommended)</option>
+                              <option value="90">90 Days</option>
+                              <option value="never">Never (No Expiration)</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        {/* Active Direct Link View */}
+                        {activeDirectLink && directLinkStatus === 'active' ? (
+                          <div className="space-y-3">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-card p-3.5 rounded-lg border border-border">
+                              <div className="flex-1 min-w-0">
+                                <span className="text-[10px] text-muted-foreground block font-mono">Private Dashboard URL:</span>
+                                <span className="font-mono text-xs text-sky-400 font-medium truncate block select-all">
+                                  {activeDirectLink.url || (typeof window !== 'undefined' ? `${window.location.origin}/client-portal/dashboard?token=${activeDirectLink.tokenPrefix}` : '')}
+                                </span>
+                                <div className="flex items-center gap-3 mt-1.5 text-[10px] text-muted-foreground">
+                                  <span>Created: {new Date(activeDirectLink.createdAt).toLocaleDateString()}</span>
+                                  <span>•</span>
+                                  <span className={activeDirectLink.expiresAt && Date.now() > activeDirectLink.expiresAt ? 'text-amber-400 font-medium' : 'text-emerald-400 font-medium'}>
+                                    {activeDirectLink.expiresAt
+                                      ? `Expires: ${new Date(activeDirectLink.expiresAt).toLocaleDateString()}`
+                                      : 'Never Expires (Permanent)'}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                {/* Copy Button */}
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyDirectLink(activeDirectLink.url)}
+                                  className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-xs"
+                                >
+                                  {copiedDirectLink ? (
+                                    <>
+                                      <Check className="w-3.5 h-3.5" />
+                                      <span>Copied Link!</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3.5 h-3.5" />
+                                      <span>Copy Private Link</span>
+                                    </>
+                                  )}
+                                </button>
+
+                                {/* Test / Open Link */}
+                                {activeDirectLink.url && (
+                                  <a
+                                    href={activeDirectLink.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="p-1.5 rounded-lg border border-border bg-card hover:bg-muted text-foreground transition-colors"
+                                    title="Open Private Link in New Tab"
+                                  >
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                  </a>
+                                )}
+
+                                {/* Regenerate Button */}
+                                <button
+                                  type="button"
+                                  onClick={handleRegenerateDirectLink}
+                                  disabled={isGeneratingDirectLink}
+                                  className="px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted text-[11px] font-medium text-foreground transition-colors flex items-center gap-1"
+                                  title="Invalidate old link and generate a new token"
+                                >
+                                  <RefreshCw className={`w-3.5 h-3.5 ${isGeneratingDirectLink ? 'animate-spin' : ''}`} />
+                                  <span>Regenerate</span>
+                                </button>
+
+                                {/* Revoke Button */}
+                                <button
+                                  type="button"
+                                  onClick={handleRevokeDirectLink}
+                                  className="px-2.5 py-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 text-[11px] font-semibold transition-colors flex items-center gap-1"
+                                  title="Immediately revoke access"
+                                >
+                                  <Lock className="w-3.5 h-3.5" />
+                                  <span>Revoke</span>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        ) : activeDirectLink && (directLinkStatus === 'revoked' || directLinkStatus === 'expired') ? (
+                          <div className="p-4 rounded-lg bg-card border border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <AlertCircle className="w-4 h-4 text-amber-500 shrink-0" />
+                                <span className="font-semibold text-foreground">
+                                  {directLinkStatus === 'revoked' ? 'Private Link Revoked' : 'Private Link Expired'}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-muted-foreground mt-0.5">
+                                {directLinkStatus === 'revoked'
+                                  ? 'Access through the previous private link is permanently disabled. Click Regenerate to issue a new secure link.'
+                                  : 'The validity duration for this link has elapsed. Click Regenerate to issue a fresh link.'}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={handleRegenerateDirectLink}
+                              disabled={isGeneratingDirectLink}
+                              className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-xs shrink-0"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${isGeneratingDirectLink ? 'animate-spin' : ''}`} />
+                              <span>Regenerate Private Link</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-card p-3.5 rounded-lg border border-border text-xs">
+                            <div>
+                              <span className="font-medium text-foreground">No Private Link Generated Yet</span>
+                              <p className="text-[11px] text-muted-foreground">
+                                Create an unguessable direct access link for {activeCompany?.name || 'this client'} with one click.
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleGenerateDirectLink()}
+                              disabled={isGeneratingDirectLink}
+                              className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-xs shrink-0"
+                            >
+                              <Key className="w-3.5 h-3.5" />
+                              <span>Generate Private Link</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Section 2: Alternative Access: Email & Password Authentication */}
                   <div className="p-5 rounded-xl border border-border bg-card space-y-4">
                     <div className="flex items-center justify-between border-b border-border pb-3">
                       <div>
                         <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
                           <Key className="w-3.5 h-3.5 text-sky-500" />
-                          <span>Create Client Access</span>
+                          <span>Alternative Access: Email & Password Authentication</span>
                         </h4>
                         <p className="text-[11px] text-muted-foreground mt-0.5">
-                          Provision secure authentication credentials for {activeCompany.name} representatives.
+                          Provision standard login credentials for {activeCompany.name} representatives.
                         </p>
                       </div>
                     </div>
