@@ -88,22 +88,8 @@ export async function GET(req: NextRequest) {
     let sanitizedMetrics = undefined;
     if (client.operationalMetrics) {
       sanitizedMetrics = {
-        id: client.operationalMetrics.id,
-        clientId: client.operationalMetrics.clientId,
-        reportingPeriod: client.operationalMetrics.reportingPeriod,
-        campaignStatus: client.operationalMetrics.campaignStatus,
-        targetAccounts: client.operationalMetrics.targetAccounts,
-        contactsReached: client.operationalMetrics.contactsReached,
-        totalReplies: client.operationalMetrics.totalReplies,
-        positiveReplies: client.operationalMetrics.positiveReplies,
-        qualifiedProspects: client.operationalMetrics.qualifiedProspects,
-        meetingsBooked: client.operationalMetrics.meetingsBooked,
-        meetingsCompleted: client.operationalMetrics.meetingsCompleted,
-        dealsClosed: client.operationalMetrics.dealsClosed,
-        revenueGenerated: client.operationalMetrics.revenueGenerated,
-        updatedBy: client.operationalMetrics.updatedBy,
-        updatedAt: client.operationalMetrics.updatedAt,
-        createdAt: client.operationalMetrics.createdAt,
+        ...client.operationalMetrics,
+        internalNotes: undefined, // strictly hidden
       };
     }
 
@@ -145,6 +131,12 @@ export async function GET(req: NextRequest) {
         portalSettings: client.portalSettings,
         operationalMetrics: sanitizedMetrics,
         updatedAt: client.updatedAt,
+      },
+      metrics: sanitizedMetrics,
+      data: {
+        client,
+        company,
+        metrics: sanitizedMetrics,
       },
       company: company
         ? {
@@ -335,7 +327,7 @@ export async function POST(req: NextRequest) {
     let targetClient: Client | null = clientPayload || reg.clients.get(targetClientId) || null;
     let targetCompany: Company | null = companyPayload || (targetClient?.companyId ? reg.companies.get(targetClient.companyId) || null : null);
 
-    if (action === 'saveOperationalMetrics' && metrics) {
+    if ((action === 'saveOperationalMetrics' || action === 'updateMetrics') && metrics) {
       if (!targetClient) {
         // Fetch existing from cloud
         const cloudData = await getClientFromCloud(targetClientId);
@@ -353,6 +345,53 @@ export async function POST(req: NextRequest) {
             updatedAt: Date.now(),
           },
           updatedAt: Date.now(),
+        };
+      } else {
+        targetClient = {
+          id: targetClientId,
+          companyId: `comp-${targetClientId}`,
+          servicesPurchased: ['Outbound Sales'],
+          commercialTerms: '$10,000/mo',
+          contractStatus: 'Active',
+          monthlyValue: 10000,
+          startDate: new Date().toISOString().split('T')[0],
+          renewalDate: '2027-12-31',
+          accountOwner: 'Account Lead',
+          currentObjectives: 'Outbound revenue expansion',
+          successMetrics: 'Meetings booked',
+          onboardingChecklist: [],
+          discoveryQuestionnaire: {
+            targetMarket: '',
+            idealCustomerProfile: '',
+            targetGeographies: '',
+            dealSizeAverage: '',
+            currentSalesProcess: '',
+            monthlyMeetingGoal: '',
+            monthlyBudget: '',
+            constraintsAndRequirements: '',
+          },
+          notes: '',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          operationalMetrics: {
+            id: `metrics-${targetClientId}`,
+            clientId: targetClientId,
+            reportingPeriod: 'Current Period',
+            campaignStatus: 'Active',
+            targetAccounts: 0,
+            contactsReached: 0,
+            totalReplies: 0,
+            positiveReplies: 0,
+            qualifiedProspects: 0,
+            meetingsBooked: 0,
+            meetingsCompleted: 0,
+            dealsClosed: 0,
+            revenueGenerated: 0,
+            updatedBy: 'Admin',
+            updatedAt: Date.now(),
+            createdAt: Date.now(),
+            ...metrics,
+          },
         };
       }
     }

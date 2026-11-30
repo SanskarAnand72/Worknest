@@ -420,7 +420,7 @@ describe('RevRecovery OS - Email Outreach Analytics Suite', () => {
         }),
       });
 
-      const saveRes = await syncPostHandler(saveReq);
+      const saveRes = await syncPostHandler(saveReq as any);
       const saveJson = await saveRes.json();
       expect(saveJson.success).toBe(true);
 
@@ -439,7 +439,7 @@ describe('RevRecovery OS - Email Outreach Analytics Suite', () => {
         }),
       });
 
-      const delRes = await syncPostHandler(deleteReq);
+      const delRes = await syncPostHandler(deleteReq as any);
       const delJson = await delRes.json();
       expect(delJson.success).toBe(true);
 

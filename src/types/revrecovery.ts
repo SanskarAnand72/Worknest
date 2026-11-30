@@ -156,9 +156,32 @@ export interface ClientOperationalMetrics {
   meetingsCancelled?: number;
   meetingsRescheduled?: number;
   meetingsPending?: number;
+  meetingNoShows?: number;
   dealsLost?: number;
   dealsInProgress?: number;
   potentialDealValue?: number;
+
+  // Dedicated LinkedIn Outreach Metrics
+  linkedinConnectionRequestsSent?: number;
+  linkedinConnectionRequestsAccepted?: number;
+  linkedinProspectsMessaged?: number;
+  linkedinFollowUpsSent?: number;
+  linkedinRepliesReceived?: number;
+  linkedinPositiveReplies?: number;
+  linkedinInterestedProspects?: number;
+  linkedinMeetingsBooked?: number;
+
+  // Dedicated Email Outreach Metrics
+  emailProspectsContacted?: number;
+  emailSent?: number;
+  emailFollowUpsSent?: number;
+  emailRepliesReceived?: number;
+  emailPositiveReplies?: number;
+  emailInterestedProspects?: number;
+  emailBounced?: number;
+  emailMeetingsBooked?: number;
+
+  historicalDate?: string;
   internalNotes?: string;
   updatedBy: string;
   updatedAt: number;
@@ -343,6 +366,7 @@ export interface Meeting {
   prospectName?: string;
   companyName?: string;
   emailOrLinkedIn?: string;
+  outreachSource?: 'LinkedIn' | 'Email' | string;
   timeZone?: string;
   meetingLink?: string;
   assignedTeamMember?: string;
