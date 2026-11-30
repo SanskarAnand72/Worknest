@@ -188,11 +188,11 @@ export async function POST(req: NextRequest) {
       registerPortalUser(existingUser);
     }
 
-    const isSeedUser = existingUser && existingUser.id === 'cpu-syscraft-aryan';
+    const isLegacyDemoSyscraft = existingUser && (existingUser.clientId === 'client-syscraft' || existingUser.id === 'cpu-syscraft-aryan');
     const isSameEmailRebind =
       targetClient.contactEmail && targetClient.contactEmail.toLowerCase().trim() === normalizedEmail;
 
-    if (existingUser && existingUser.clientId !== targetClient.id && !isSeedUser && !isSameEmailRebind) {
+    if (existingUser && existingUser.clientId !== targetClient.id && !isLegacyDemoSyscraft && !isSameEmailRebind) {
       const otherClient = reg.clients.get(existingUser.clientId);
       const otherCompany = otherClient ? reg.companies.get(otherClient.companyId) : undefined;
       const otherName = existingUser.clientName || otherCompany?.name || existingUser.clientId;
@@ -209,6 +209,7 @@ export async function POST(req: NextRequest) {
     // 4. Secure Firebase Authentication Account Creation
     const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
     let authMethodNote = 'Account credentials configured successfully.';
+    let firebaseUid: string | undefined = existingUser?.firebaseUid;
 
     if (apiKey) {
       try {
@@ -229,8 +230,14 @@ export async function POST(req: NextRequest) {
         const signUpData = await signUpRes.json();
         if (signUpRes.ok && signUpData.idToken) {
           authMethodNote = 'Firebase Authentication account created securely.';
+          if (signUpData.localId) {
+            firebaseUid = signUpData.localId;
+          }
         } else if (signUpData.error?.message === 'EMAIL_EXISTS') {
           authMethodNote = 'Existing Firebase Authentication account associated with client dashboard.';
+          if (signUpData.localId) {
+            firebaseUid = signUpData.localId;
+          }
         }
       } catch (fbErr) {
         // Fall back gracefully in offline/sandboxed environments
@@ -252,11 +259,28 @@ export async function POST(req: NextRequest) {
       invitedAt: existingUser?.invitedAt || Date.now(),
       lastLoginAt: existingUser?.lastLoginAt,
       portalPasswordHash: passwordHash,
+      firebaseUid,
+      workspaceId: 'ws-main',
       createdAt: existingUser?.createdAt || Date.now(),
     };
 
     // Permanent Cloud Firestore persistence
     await savePortalUserToCloud(portalUser);
+    if (firebaseUid) {
+      try {
+        const { saveClientAuthMappingToCloud } = await import('@/lib/firestoreCloudSync');
+        await saveClientAuthMappingToCloud({
+          firebaseUid,
+          email: normalizedEmail,
+          clientId: targetClient.id,
+          companyId: targetClient.companyId,
+          workspaceId: 'ws-main',
+          createdAt: Date.now(),
+        });
+      } catch (mapErr) {
+        console.warn('saveClientAuthMappingToCloud notice:', mapErr);
+      }
+    }
 
     // Update target client record
     targetClient.portalAccessStatus = 'Active';

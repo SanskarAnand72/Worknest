@@ -28,6 +28,7 @@ async function authenticateWithFirebase(
   error?: string;
   canResetPassword?: boolean;
   idToken?: string;
+  localId?: string;
   displayName?: string;
 }> {
   const normalizedEmail = email.trim().toLowerCase();
@@ -87,7 +88,7 @@ async function authenticateWithFirebase(
           console.warn('accounts:lookup displayName check notice:', lookupErr);
         }
 
-        return { success: true, idToken: signInData.idToken, displayName: resolvedDisplayName };
+        return { success: true, idToken: signInData.idToken, localId: signInData.localId, displayName: resolvedDisplayName };
       }
 
       const errorMsg = signInData.error?.message || '';
@@ -243,19 +244,17 @@ export async function POST(req: NextRequest) {
 
     const normalizedEmail = email.trim().toLowerCase();
 
-    // 1. Ensure user and client are loaded from Cloud Firestore if not in memory
-    if (!reg.portalUsers.has(normalizedEmail)) {
-      const cloudUser = await getPortalUserFromCloud(normalizedEmail);
-      if (cloudUser) {
-        registerPortalUser(cloudUser);
-        if (cloudUser.portalPasswordHash) {
-          registerCredentialHash(normalizedEmail, cloudUser.portalPasswordHash);
-        }
-        if (cloudUser.clientId && !reg.clients.has(cloudUser.clientId)) {
-          const cloudClientData = await getClientFromCloud(cloudUser.clientId);
-          if (cloudClientData.client) {
-            registerClient(cloudClientData.client, cloudClientData.company || undefined);
-          }
+    // 1. Ensure user and client are loaded from Cloud Firestore
+    const cloudUser = await getPortalUserFromCloud(normalizedEmail);
+    if (cloudUser) {
+      registerPortalUser(cloudUser);
+      if (cloudUser.portalPasswordHash) {
+        registerCredentialHash(normalizedEmail, cloudUser.portalPasswordHash);
+      }
+      if (cloudUser.clientId) {
+        const cloudClientData = await getClientFromCloud(cloudUser.clientId);
+        if (cloudClientData.client) {
+          registerClient(cloudClientData.client, cloudClientData.company || undefined);
         }
       }
     }
@@ -328,11 +327,26 @@ export async function POST(req: NextRequest) {
     // 5. Update user status to 'active' on successful authentication
     const updatedUser: ClientPortalUser = {
       ...invitedUser,
+      firebaseUid: authResult.localId || invitedUser.firebaseUid,
+      workspaceId: 'ws-main',
       status: 'active',
       lastLoginAt: Date.now(),
     };
     registerPortalUser(updatedUser);
     savePortalUserToCloud(updatedUser).catch(() => {});
+    if (authResult.localId) {
+      try {
+        const { saveClientAuthMappingToCloud } = await import('@/lib/firestoreCloudSync');
+        saveClientAuthMappingToCloud({
+          firebaseUid: authResult.localId,
+          email: normalizedEmail,
+          clientId: updatedUser.clientId,
+          companyId: company?.id || client.companyId,
+          workspaceId: 'ws-main',
+          createdAt: Date.now(),
+        }).catch(() => {});
+      } catch (e) {}
+    }
 
     // 6. Fetch latest persisted client and company from Cloud Firestore if available
     let effectiveClient = client;

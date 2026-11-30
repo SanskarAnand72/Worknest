@@ -28,7 +28,7 @@ describe('Simplified Client Portal Access System (Request #10)', () => {
     lastContactDate: '2026-11-20',
     createdAt: Date.now(),
     updatedAt: Date.now(),
-  };
+  } as any;
 
   const mockClientA: Client = {
     id: 'client-alpha-simplified',
@@ -89,7 +89,7 @@ describe('Simplified Client Portal Access System (Request #10)', () => {
     lastContactDate: '2026-11-25',
     createdAt: Date.now(),
     updatedAt: Date.now(),
-  };
+  } as any;
 
   const mockClientB: Client = {
     id: 'client-beta-simplified',

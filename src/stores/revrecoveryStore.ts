@@ -367,39 +367,33 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
           const raw = localStorage.getItem('revrecovery_portal_session');
           if (raw) {
             const sess = JSON.parse(raw);
-            if (sess.client?.operationalMetrics?.targetAccounts === 450) {
-              sess.client.operationalMetrics = {
-                ...sess.client.operationalMetrics,
-                targetAccounts: 0,
-                contactsReached: 0,
-                totalReplies: 0,
-                positiveReplies: 0,
-                qualifiedProspects: 0,
-                meetingsBooked: 0,
-                meetingsCompleted: 0,
-                dealsClosed: 0,
-                revenueGenerated: 0,
-              };
-              localStorage.setItem('revrecovery_portal_session', JSON.stringify(sess));
-            }
-            if (sess.client && !mergedClients.some((c) => c.id === sess.client.id)) {
-              mergedClients.push(sess.client);
-            }
-            if (sess.company && !mergedCompanies.some((c) => c.id === sess.company.id)) {
-              mergedCompanies.push(sess.company);
-            }
-            if (!sessionClientId && (sess.clientId || sess.client?.id)) {
-              sessionClientId = sess.clientId || sess.client?.id;
-            }
-            if (!sessionUser && sess.user) {
-              sessionUser = sess.user;
+            if (sess.clientId === 'client-syscraft' || sess.company?.name === 'syscraft') {
+              localStorage.removeItem('revrecovery_portal_session');
+            } else {
+              if (sess.client && sess.client.id !== 'client-syscraft' && !mergedClients.some((c) => c.id === sess.client.id)) {
+                mergedClients.push(sess.client);
+              }
+              if (sess.company && sess.company.id !== 'comp-syscraft' && !mergedCompanies.some((c) => c.id === sess.company.id)) {
+                mergedCompanies.push(sess.company);
+              }
+              if (!sessionClientId && (sess.clientId || sess.client?.id) && sess.clientId !== 'client-syscraft') {
+                sessionClientId = sess.clientId || sess.client?.id;
+              }
+              if (!sessionUser && sess.user && sess.user.id !== 'cpu-syscraft-aryan') {
+                sessionUser = sess.user;
+              }
             }
           }
         } catch (e) {}
       }
 
+      // Filter out any legacy hardcoded syscraft references
+      const filteredCompanies = mergedCompanies.filter((c) => c.id !== 'comp-syscraft' && c.name?.toLowerCase() !== 'syscraft');
+      const filteredClients = mergedClients.filter((c) => c.id !== 'client-syscraft');
+      const filteredPortalUsers = (data.clientPortalUsers || []).filter((u: ClientPortalUser) => u.id !== 'cpu-syscraft-aryan' && u.clientId !== 'client-syscraft');
+
       // Ensure any legacy demo operational metrics are zeroed out
-      const sanitizedClients = mergedClients.map((c) => {
+      const sanitizedClients = filteredClients.map((c) => {
         if (
           c.operationalMetrics &&
           (c.operationalMetrics.targetAccounts === 450 || c.operationalMetrics.id === 'op-syscraft-1')
@@ -425,11 +419,11 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
 
       set({
         isInitialized: true,
-        companies: mergedCompanies,
+        companies: filteredCompanies,
         contacts: data.contacts,
         leads: data.leads,
         clients: sanitizedClients,
-        clientPortalUsers: data.clientPortalUsers || [],
+        clientPortalUsers: filteredPortalUsers,
         portalClientId: sessionClientId || get().portalClientId,
         portalClientUser: sessionUser || get().portalClientUser,
         isClientPortalMode: Boolean(sessionClientId || get().portalClientId || get().isClientPortalMode),
@@ -593,7 +587,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
   // Company Actions
   addCompany: async (data) => {
     const newCompany: Company = {
-      id: generateId(),
+      id: data.id || generateId(),
       name: data.name || 'Untitled Company',
       website: data.website || '',
       linkedinUrl: data.linkedinUrl || '',
@@ -616,6 +610,16 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const updated = [newCompany, ...get().companies];
     set({ companies: updated });
     await saveEntityToRevDB('companies', newCompany);
+
+    const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined' && !(typeof process !== 'undefined' && process.env.VITEST);
+    if (isBrowser) {
+      try {
+        const { saveCompanyToCloud } = await import('@/lib/firestoreCloudSync');
+        await saveCompanyToCloud(newCompany);
+      } catch (syncErr) {
+        console.warn('[CloudSync] saveCompanyToCloud notice in addCompany:', syncErr);
+      }
+    }
     return newCompany;
   },
 
@@ -625,7 +629,18 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     );
     set({ companies: updated });
     const target = updated.find((c) => c.id === id);
-    if (target) await saveEntityToRevDB('companies', target);
+    if (target) {
+      await saveEntityToRevDB('companies', target);
+      const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined' && !(typeof process !== 'undefined' && process.env.VITEST);
+      if (isBrowser) {
+        try {
+          const { saveCompanyToCloud } = await import('@/lib/firestoreCloudSync');
+          await saveCompanyToCloud(target);
+        } catch (syncErr) {
+          console.warn('[CloudSync] saveCompanyToCloud notice in updateCompany:', syncErr);
+        }
+      }
+    }
   },
 
   deleteCompany: async (id) => {
@@ -916,7 +931,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
 
   // Client Actions
   addClient: async (data) => {
-    const clientId = generateId();
+    const clientId = data.id || generateId();
     const contact = data.primaryContactId ? get().contacts.find((c) => c.id === data.primaryContactId) : null;
     const currentMonthYear = new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 
@@ -985,6 +1000,25 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const updated = [newClient, ...get().clients];
     set({ clients: updated });
     await saveEntityToRevDB('clients', newClient);
+
+    const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined' && !(typeof process !== 'undefined' && process.env.VITEST);
+    if (isBrowser) {
+      try {
+        const company = get().companies.find((comp) => comp.id === newClient.companyId);
+        await fetch('/api/client-portal/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'saveClient',
+            clientId: newClient.id,
+            client: newClient,
+            company,
+          }),
+        });
+      } catch (syncErr) {
+        console.warn('[CloudSync] Sync notice in addClient:', syncErr);
+      }
+    }
     return newClient;
   },
 
@@ -1366,14 +1400,61 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         const raw = localStorage.getItem('revrecovery_portal_session');
         if (raw) {
           const session = JSON.parse(raw);
-          if (session.client && (session.client.id === clientId || !client)) {
+          if (session.client && session.client.id === clientId) {
             client = client || session.client;
-            if (!company && session.company) {
+            if (!company && session.company && session.company.id === client?.companyId) {
               company = session.company;
             }
           }
         }
       } catch (e) {}
+    }
+
+    const defaultSettings: ClientPortalSettings = {
+      enabled: true,
+      allowedMetrics: ['leads', 'outreach', 'replies', 'qualified', 'meetings', 'conversions'],
+      allowedTabs: ['overview', 'campaigns', 'meetings', 'projects', 'documents'],
+      kpiTargets: {
+        monthlyOutreach: 500,
+        monthlyLeads: 250,
+        monthlyQualified: 30,
+        monthlyMeetings: 15,
+        targetConversionRate: 5.0,
+      },
+      sharedDocIds: [],
+    };
+
+    if (!client) {
+      return {
+        client: null,
+        company: null,
+        settings: defaultSettings,
+        leads: [],
+        activities: [],
+        meetings: [],
+        projects: [],
+        documents: [],
+        metrics: {
+          outreachSent: 0,
+          repliesReceived: 0,
+          positiveReplies: 0,
+          qualifiedProspects: 0,
+          meetingsBooked: 0,
+          dealsClosed: 0,
+          revenueGenerated: 0,
+          replyRate: 0,
+          positiveRate: 0,
+          conversionRate: 0,
+          leadsGenerated: 0,
+          meetingsCompleted: 0,
+          conversions: 0,
+          contactsReached: 0,
+          targetAccounts: 0,
+          totalReplies: 0,
+        },
+        sharedDocuments: [],
+        historicalMetrics: [],
+      };
     }
 
     if (!company && client) {
@@ -1399,20 +1480,6 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         updatedAt: Date.now(),
       };
     }
-
-    const defaultSettings: ClientPortalSettings = {
-      enabled: true,
-      allowedMetrics: ['leads', 'outreach', 'replies', 'qualified', 'meetings', 'conversions'],
-      allowedTabs: ['overview', 'campaigns', 'meetings', 'projects', 'documents'],
-      kpiTargets: {
-        monthlyOutreach: 500,
-        monthlyLeads: 250,
-        monthlyQualified: 30,
-        monthlyMeetings: 15,
-        targetConversionRate: 5.0,
-      },
-      sharedDocIds: [],
-    };
 
     const settings: ClientPortalSettings = client?.portalSettings || defaultSettings;
 

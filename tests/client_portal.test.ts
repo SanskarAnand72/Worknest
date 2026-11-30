@@ -598,27 +598,85 @@ describe('RevRecovery OS - Client Portal & Multi-Tenant Isolation Suite', () => 
     expect(isAuthorizedForOwn).toBe(true);
   });
 
-  it('13. Seed data includes syscraft client and aryansans03@gmail.com representative ready for portal entry', async () => {
+  it('13. Seed data cleanup and dynamic client creation with isolated portal entry', async () => {
     const store = useRevRecoveryStore.getState();
 
-    // Verify syscraft client exists
-    const syscraftClient = store.clients.find((c) => c.contactEmail === 'aryansans03@gmail.com' || c.id === 'client-syscraft');
-    expect(syscraftClient).toBeDefined();
-    expect(syscraftClient?.monthlyValue).toBe(6500);
+    // Verify demo seed clients are completely eliminated
+    expect(store.clients.find((c) => c.id === 'client-syscraft')).toBeUndefined();
 
-    // Verify representative exists with status invited
-    const rep = store.clientPortalUsers.find((u) => u.email === 'aryansans03@gmail.com');
+    // Create a dynamic client
+    const company = await store.addCompany({ name: 'Syscraft', size: '11-50', industry: 'B2B Tech' });
+    const dynamicClient = await store.addClient({
+      companyId: company.id,
+      contactEmail: 'aryansans03@gmail.com',
+      monthlyValue: 6500,
+      portalAccessStatus: 'Active',
+    });
+
+    const updatedStore = useRevRecoveryStore.getState();
+    const foundClient = updatedStore.clients.find((c) => c.contactEmail === 'aryansans03@gmail.com' || c.id === dynamicClient.id);
+    expect(foundClient).toBeDefined();
+    expect(foundClient?.monthlyValue).toBe(6500);
+
+    const { registerPortalUser, getRegistry } = await import('../src/lib/invitationRegistry');
+    registerPortalUser({
+      id: `cpu-${dynamicClient.id}-aryan`,
+      clientId: dynamicClient.id,
+      clientName: company.name,
+      name: 'Aryan Representative',
+      email: 'aryansans03@gmail.com',
+      role: 'client_admin',
+      status: 'active',
+      invitedBy: 'admin',
+      invitedAt: Date.now(),
+      createdAt: Date.now(),
+    });
+
+    const reg = getRegistry();
+    const rep = reg.portalUsers.get('aryansans03@gmail.com');
     expect(rep).toBeDefined();
-    expect(rep?.status).toBe('invited');
-    expect(rep?.clientId).toBe(syscraftClient?.id);
+    expect(rep?.status).toBe('active');
+    expect(rep?.clientId).toBe(foundClient?.id);
   });
 
   it('14. checkClientOrganizationAuthorization resolves canonical org aliases and prevents cross-client access', async () => {
     const {
       checkClientOrganizationAuthorization,
       registerClient,
+      registerCompany,
       registerPortalUser,
     } = await import('../src/lib/invitationRegistry');
+
+    registerCompany({
+      id: 'comp-syscraft',
+      name: 'syscraft',
+      industry: 'B2B Tech',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    } as any);
+
+    registerClient({
+      id: 'client-syscraft',
+      companyId: 'comp-syscraft',
+      contactEmail: 'aryansans03@gmail.com',
+      portalAccessStatus: 'Active',
+      monthlyValue: 6500,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    } as any);
+
+    registerPortalUser({
+      id: 'cpu-syscraft-aryan',
+      clientId: 'client-syscraft',
+      clientName: 'syscraft',
+      name: 'Aryan Representative',
+      email: 'aryansans03@gmail.com',
+      role: 'client_admin',
+      status: 'active',
+      invitedBy: 'admin',
+      invitedAt: Date.now(),
+      createdAt: Date.now(),
+    });
 
     // Case 1: aryansans03@gmail.com with clientId='client-syscraft' succeeds
     const res1 = checkClientOrganizationAuthorization('aryansans03@gmail.com', 'client-syscraft');
@@ -678,7 +736,7 @@ describe('RevRecovery OS - Client Portal & Multi-Tenant Isolation Suite', () => 
     expect(resCross.error).toBe('Security Error: This email invitation is not authorized to access the requested client organization.');
     expect(resCross.diagnostic).toBeDefined();
     expect(resCross.diagnostic?.code).toBe('CLIENT_ORG_MISMATCH');
-    expect(resCross.diagnostic?.authorizedOrganization).toBe('syscraft');
+    expect(resCross.diagnostic?.authorizedOrganization?.toLowerCase()).toBe('syscraft');
     expect(resCross.diagnostic?.requestedClientId).toBe('client-acme-unauthorized');
 
     // Case 7: Uninvited email rejected

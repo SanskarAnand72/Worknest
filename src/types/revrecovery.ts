@@ -229,6 +229,8 @@ export interface ClientPortalUser {
   invitedAt: number;
   lastLoginAt?: number;
   portalPasswordHash?: string;
+  firebaseUid?: string;
+  workspaceId?: string;
   createdAt: number;
 }
 

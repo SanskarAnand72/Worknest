@@ -347,6 +347,95 @@ export async function getClientFromCloud(
 }
 
 /**
+ * Saves a company to Cloud Firestore
+ */
+export async function saveCompanyToCloud(
+  company: Company,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!company || !company.id) return false;
+  return saveDocToFirestore('companies', company.id, company, workspaceId);
+}
+
+/**
+ * Reads a company from Cloud Firestore
+ */
+export async function getCompanyFromCloud(
+  companyId: string,
+  workspaceId: string = 'ws-main'
+): Promise<Company | null> {
+  if (!companyId) return null;
+  const raw = await getDocFromFirestore('companies', companyId, workspaceId);
+  return (raw as Company) || null;
+}
+
+export interface ClientAuthMapping {
+  uid?: string;
+  firebaseUid?: string;
+  email: string;
+  clientId: string;
+  workspaceId?: string;
+  clientName?: string;
+  companyId?: string;
+  role?: string;
+  status?: 'active' | 'revoked';
+  updatedAt?: number;
+  createdAt?: number;
+}
+
+/**
+ * Saves a permanent client authorization mapping by Firebase Auth UID and email in Cloud Firestore
+ */
+export async function saveClientAuthMappingToCloud(
+  mapping: ClientAuthMapping,
+  workspaceId: string = 'ws-main'
+): Promise<boolean> {
+  if (!mapping || !mapping.clientId) return false;
+  const effectiveUid = mapping.uid || mapping.firebaseUid;
+  const sanitized = {
+    ...mapping,
+    uid: effectiveUid,
+    workspaceId,
+    updatedAt: Date.now(),
+  };
+
+  let saved = true;
+  // 1. Save under portalUsers/user_<sanitizedEmail>
+  if (mapping.email) {
+    const emailDocId = 'user_' + mapping.email.toLowerCase().trim().replace(/[^a-zA-Z0-9_]/g, '_');
+    saved = (await saveDocToFirestore('portalUsers', emailDocId, sanitized, workspaceId)) && saved;
+  }
+
+  // 2. Save under portalUsers/uid_<uid> and clientAuthMappings collection for direct UID lookup
+  if (effectiveUid) {
+    const uidDocId = 'uid_' + effectiveUid.trim();
+    saved = (await saveDocToFirestore('portalUsers', uidDocId, sanitized, workspaceId)) && saved;
+    saved = (await saveDocToFirestore('clientAuthMappings', effectiveUid.trim(), sanitized, workspaceId)) && saved;
+  }
+
+  return saved;
+}
+
+/**
+ * Looks up client authorization mapping by Firebase Auth UID from Cloud Firestore
+ */
+export async function getClientAuthMappingByUid(
+  uid: string,
+  workspaceId: string = 'ws-main'
+): Promise<ClientAuthMapping | null> {
+  if (!uid) return null;
+  // Check clientAuthMappings first
+  const rawMapping = await getDocFromFirestore('clientAuthMappings', uid.trim(), workspaceId);
+  if (rawMapping) return rawMapping as ClientAuthMapping;
+
+  // Fallback to portalUsers/uid_<uid>
+  const rawUidUser = await getDocFromFirestore('portalUsers', 'uid_' + uid.trim(), workspaceId);
+  if (rawUidUser) return rawUidUser as ClientAuthMapping;
+
+  return null;
+}
+
+/**
  * Saves a client portal user permanently to Cloud Firestore
  * Note: Never stores plaintext passwords; only secure portalPasswordHash
  */
@@ -369,8 +458,19 @@ export async function savePortalUserToCloud(
     createdAt: user.createdAt || Date.now(),
     lastLoginAt: user.lastLoginAt || null,
     portalPasswordHash: user.portalPasswordHash || null,
+    firebaseUid: user.firebaseUid || null,
+    workspaceId: user.workspaceId || workspaceId,
   };
-  return saveDocToFirestore('portalUsers', docId, sanitizedUser, workspaceId);
+
+  const saved = await saveDocToFirestore('portalUsers', docId, sanitizedUser, workspaceId);
+
+  // If user has firebaseUid, also index under uid_<firebaseUid> and clientAuthMappings
+  if (user.firebaseUid) {
+    await saveDocToFirestore('portalUsers', 'uid_' + user.firebaseUid.trim(), sanitizedUser, workspaceId);
+    await saveDocToFirestore('clientAuthMappings', user.firebaseUid.trim(), sanitizedUser, workspaceId);
+  }
+
+  return saved;
 }
 
 /**

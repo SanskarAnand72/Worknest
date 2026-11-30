@@ -123,10 +123,11 @@ export interface RevRecoveryDataBundle {
 
 // Demo IDs that were preloaded in older versions and should be cleanly migrated away
 const DEMO_IDS = new Set([
-  'comp-1', 'comp-2', 'comp-3', 'comp-4', 'comp-5', 'comp-6',
+  'comp-1', 'comp-2', 'comp-3', 'comp-4', 'comp-5', 'comp-6', 'comp-syscraft',
   'cont-1', 'cont-2', 'cont-3', 'cont-4', 'cont-5', 'cont-6',
   'lead-1', 'lead-2', 'lead-3', 'lead-4', 'lead-5', 'lead-6',
-  'client-1', 'client-2', 'client-3', 'client-4',
+  'client-1', 'client-2', 'client-3', 'client-4', 'client-syscraft',
+  'cpu-syscraft-aryan',
   'proj-1', 'proj-2', 'proj-3', 'proj-4',
   'task-1', 'task-2', 'task-3', 'task-4', 'task-5', 'task-6',
   'meet-1', 'meet-2', 'meet-3', 'meet-4',
@@ -138,7 +139,7 @@ const DEMO_IDS = new Set([
 async function cleanDemoDataMigration(db: IDBPDatabase<RevRecoveryDB>): Promise<void> {
   const storesToClean: (keyof RevRecoveryDB)[] = [
     'companies', 'contacts', 'leads', 'clients', 'projects',
-    'tasks', 'meetings', 'proposals', 'contentItems', 'teamMembers', 'activities',
+    'tasks', 'meetings', 'proposals', 'contentItems', 'teamMembers', 'activities', 'clientPortalUsers',
   ];
 
   try {

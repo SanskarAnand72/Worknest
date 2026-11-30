@@ -97,7 +97,7 @@ export function hasRegisteredCredentialHash(email: string): boolean {
  * Initializes registry with seed data and canonical aliases
  */
 export function ensureRegistryInitialized(): InvitationRegistry {
-  if (!globalRegistry.isInitialized || globalRegistry.clients.size === 0) {
+  if (!globalRegistry.isInitialized) {
     // 1. Populate Companies
     SEED_COMPANIES.forEach((comp) => {
       globalRegistry.companies.set(comp.id, comp);
@@ -467,98 +467,6 @@ export function checkClientOrganizationAuthorization(
     ? reg.clients.get(requestedClientId!) ||
       Array.from(reg.clients.values()).find((c) => c.id.toLowerCase() === normRequested)
     : undefined;
-
-  // If client record does not exist on this serverless instance, but requestedClientId is provided and not claimed by a different email,
-  // dynamically provision an active client container so real clients can log in smoothly
-  if (!existingClientRecord && !invitedUser && normRequested) {
-    const existingOther = Array.from(reg.clients.values()).find(
-      (c) => c.id.toLowerCase() === normRequested && c.contactEmail && c.contactEmail.toLowerCase().trim() !== normalizedEmail
-    );
-    if (!existingOther) {
-      const compName = normRequested.replace(/^client-/, '').replace(/[-_]/g, ' ');
-      const capName = compName.charAt(0).toUpperCase() + compName.slice(1);
-      const dynamicClient: Client = {
-        id: requestedClientId!,
-        companyId: `comp-${requestedClientId}`,
-        contactEmail: normalizedEmail,
-        portalAccessStatus: 'Active',
-        servicesPurchased: ['Performance Dashboard Suite'],
-        commercialTerms: 'Standard Contract Terms',
-        contractStatus: 'Active',
-        monthlyValue: 0,
-        currency: 'USD',
-        startDate: new Date().toISOString().split('T')[0],
-        renewalDate: new Date(Date.now() + 365 * 86400000).toISOString().split('T')[0],
-        accountOwner: 'Account Manager',
-        currentObjectives: 'Deliver pipeline transparency.',
-        successMetrics: 'Live lead tracking.',
-        onboardingChecklist: [],
-        discoveryQuestionnaire: {
-          targetMarket: 'Enterprise',
-          idealCustomerProfile: 'Executives',
-          targetGeographies: 'Global',
-          dealSizeAverage: '',
-          currentSalesProcess: '',
-          monthlyMeetingGoal: '10',
-          monthlyBudget: '',
-          constraintsAndRequirements: '',
-        },
-        notes: '',
-        portalSettings: {
-          enabled: true,
-          allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
-          allowedTabs: ['overview', 'campaigns', 'meetings'],
-          kpiTargets: {
-            monthlyOutreach: 1000,
-            monthlyLeads: 500,
-            monthlyMeetings: 10,
-            monthlyQualified: 20,
-            targetConversionRate: 5,
-          },
-          sharedDocIds: [],
-          sharedNotes: 'Welcome to your RevRecovery performance portal.',
-        },
-        portalUserIds: [`cpu-${requestedClientId}`],
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      const dynamicComp: Company = {
-        id: `comp-${requestedClientId}`,
-        name: capName || 'Client Organization',
-        website: '',
-        linkedinUrl: '',
-        industry: 'Technology',
-        country: 'United States',
-        city: '',
-        size: '11-50',
-        type: 'Client',
-        servicesOffered: 'Outbound',
-        icpCriteria: '',
-        icpMatchStatus: 'matched',
-        researchSource: 'Portal Access',
-        verificationStatus: 'Verified',
-        assignedResearcher: 'Account Manager',
-        notes: '',
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      registerClient(dynamicClient, dynamicComp);
-      client = dynamicClient;
-      invitedUser = {
-        id: `cpu-${dynamicClient.id}-${normalizedEmail.replace(/[^a-z0-9]/g, '')}`,
-        clientId: dynamicClient.id,
-        clientName: dynamicComp.name,
-        name: dynamicComp.name,
-        email: normalizedEmail,
-        role: 'client_admin',
-        status: 'active',
-        invitedBy: 'admin',
-        invitedAt: Date.now(),
-        createdAt: Date.now(),
-      };
-      reg.portalUsers.set(normalizedEmail, invitedUser);
-    }
-  }
 
   if (!invitedUser) {
     return {

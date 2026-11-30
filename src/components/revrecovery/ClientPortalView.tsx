@@ -159,15 +159,19 @@ export const ClientPortalView: React.FC = () => {
     return getClientPortalData(activeClientId, portalDateFilter);
   }, [activeClientId, portalDateFilter, getClientPortalData, clients, storeMeetings, storeLeads]);
 
-  const client = clients.find((c) => c.id === activeClientId) || portalData?.client || sessionData?.client || null;
+  const client =
+    clients.find((c) => c.id === activeClientId) ||
+    (portalData?.client && portalData.client.id === activeClientId ? portalData.client : null) ||
+    (sessionData?.client && sessionData.client.id === activeClientId ? sessionData.client : null) ||
+    null;
   const company =
     (client?.companyId ? companies.find((comp) => comp.id === client.companyId) : null) ||
-    portalData?.company ||
-    sessionData?.company ||
+    (portalData?.company && client && portalData?.client?.id === client.id ? portalData.company : null) ||
+    (sessionData?.company && client && sessionData?.client?.id === client.id ? sessionData.company : null) ||
     (client
       ? {
           id: client.companyId || `comp-${client.id}`,
-          name: portalClientUser?.clientName || sessionData?.user?.clientName || 'Client Organization',
+          name: portalClientUser?.clientName || (client.id === sessionData?.client?.id ? sessionData?.user?.clientName : undefined) || 'Client Organization',
           website: '',
           linkedinUrl: '',
           industry: 'Technology',
@@ -190,19 +194,19 @@ export const ClientPortalView: React.FC = () => {
   const settings = portalData?.settings || client?.portalSettings;
   const opMetrics = client?.operationalMetrics;
   const metrics = portalData?.metrics || {
-    leadsGenerated: opMetrics?.targetAccounts || 1,
-    outreachSent: opMetrics?.contactsReached || 0,
-    repliesReceived: opMetrics?.totalReplies || 0,
-    positiveReplies: opMetrics?.positiveReplies || 0,
-    qualifiedProspects: opMetrics?.qualifiedProspects || 0,
-    meetingsBooked: opMetrics?.meetingsBooked || 0,
-    meetingsCompleted: opMetrics?.meetingsCompleted || 0,
-    conversions: opMetrics?.dealsClosed || 0,
+    leadsGenerated: opMetrics?.targetAccounts ?? 0,
+    outreachSent: opMetrics?.contactsReached ?? 0,
+    repliesReceived: opMetrics?.totalReplies ?? 0,
+    positiveReplies: opMetrics?.positiveReplies ?? 0,
+    qualifiedProspects: opMetrics?.qualifiedProspects ?? 0,
+    meetingsBooked: opMetrics?.meetingsBooked ?? 0,
+    meetingsCompleted: opMetrics?.meetingsCompleted ?? 0,
+    conversions: opMetrics?.dealsClosed ?? 0,
     conversionRate: 0,
-    dealsClosed: opMetrics?.dealsClosed || 0,
-    revenueGenerated: opMetrics?.revenueGenerated || 0,
-    targetAccounts: opMetrics?.targetAccounts || 1,
-    contactsReached: opMetrics?.contactsReached || 0,
+    dealsClosed: opMetrics?.dealsClosed ?? 0,
+    revenueGenerated: opMetrics?.revenueGenerated ?? 0,
+    targetAccounts: opMetrics?.targetAccounts ?? 0,
+    contactsReached: opMetrics?.contactsReached ?? 0,
   };
 
   const leads = portalData?.leads || [];
