@@ -52,6 +52,7 @@ import {
   getClientPortalAccessStatus,
 } from '@/types/revrecovery';
 import { hashPortalPassword } from '@/lib/invitationRegistry';
+import { getClientPortalLoginUrl, sanitizePortalUrl } from '@/lib/domainConfig';
 import { EditClientModal } from './EditClientModal';
 import { DeleteClientModal } from './DeleteClientModal';
 import { ClientPortalManageModal } from './ClientPortalManageModal';
@@ -397,11 +398,9 @@ export const ClientsView: React.FC = () => {
         },
       });
 
-      const origin =
-        typeof window !== 'undefined' ? window.location.origin : 'https://worknest-seven-rosy.vercel.app';
       const portalUrl =
-        data.portalUrl ||
-        `${origin}/client-portal/login?email=${encodeURIComponent(emailTrimmed)}`;
+        sanitizePortalUrl(data.portalUrl) ||
+        getClientPortalLoginUrl(emailTrimmed, activeClient?.id);
 
       setLastCreatedCredentials({
         email: emailTrimmed,
@@ -525,8 +524,7 @@ export const ClientsView: React.FC = () => {
   // Copy login link handler
   const handleCopyLoginLink = (userEmail?: string) => {
     const targetEmail = userEmail || portalInviteEmail || activeClient?.contactEmail || '';
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://worknest-seven-rosy.vercel.app';
-    const loginUrl = `${origin}/client-portal/login?email=${encodeURIComponent(targetEmail.toLowerCase().trim())}`;
+    const loginUrl = getClientPortalLoginUrl(targetEmail, activeClient?.id);
     navigator.clipboard.writeText(loginUrl);
     setCopiedLoginLink(true);
     setTimeout(() => setCopiedLoginLink(false), 3000);
@@ -535,9 +533,10 @@ export const ClientsView: React.FC = () => {
   // Copy full credentials message
   const handleCopyCredentialsMessage = () => {
     if (!lastCreatedCredentials) return;
+    const cleanPortalUrl = sanitizePortalUrl(lastCreatedCredentials.portalUrl) || getClientPortalLoginUrl(lastCreatedCredentials.email, activeClient?.id);
     const msg = `RevRecovery Client Portal Credentials:
 
-Portal URL: ${lastCreatedCredentials.portalUrl}
+Portal URL: ${cleanPortalUrl}
 Authorized Email: ${lastCreatedCredentials.email}
 Password: ${lastCreatedCredentials.password}
 
@@ -1672,7 +1671,7 @@ Log in directly with these credentials to view your performance dashboard.`;
                           <div>
                             <span className="text-muted-foreground block text-[10px]">Direct Login URL:</span>
                             <span className="font-mono text-muted-foreground truncate block">
-                              {lastCreatedCredentials.portalUrl}
+                              {sanitizePortalUrl(lastCreatedCredentials.portalUrl)}
                             </span>
                           </div>
                         </div>

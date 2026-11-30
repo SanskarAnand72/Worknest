@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { Client, ClientPortalUser, ClientRole, ClientPortalSettings } from '@/types/revrecovery';
 import { useRevRecoveryStore } from '@/stores/revrecoveryStore';
+import { getClientPortalLoginUrl } from '@/lib/domainConfig';
 
 interface ClientPortalManageModalProps {
   isOpen: boolean;
@@ -172,9 +173,7 @@ export const ClientPortalManageModal: React.FC<ClientPortalManageModalProps> = (
     onClose();
   };
 
-  const portalBaseUrl = typeof window !== 'undefined'
-    ? `${window.location.origin}/client-portal/login?email=${encodeURIComponent(client.contactEmail || '')}&clientId=${client.id}`
-    : '';
+  const portalBaseUrl = getClientPortalLoginUrl(client.contactEmail, client.id);
 
   const handleCopyLink = (linkToCopy: string) => {
     navigator.clipboard.writeText(linkToCopy);

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { getAppOrigin } from '@/lib/domainConfig';
 import { ClientPortalUser } from '@/types/revrecovery';
 import {
   checkClientOrganizationAuthorization,
@@ -154,6 +155,7 @@ export async function POST(req: NextRequest) {
           body: JSON.stringify({
             requestType: 'PASSWORD_RESET',
             email: normalizedEmail,
+            continueUrl: `${getAppOrigin(req.nextUrl?.origin)}/client-portal/login`,
           }),
         }
       );

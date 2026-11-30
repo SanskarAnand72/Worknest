@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { getAppOrigin } from '@/lib/domainConfig';
 
 /**
  * POST /api/client-portal/verify-email
@@ -135,7 +136,7 @@ export async function POST(req: NextRequest) {
             body: JSON.stringify({
               requestType: 'VERIFY_EMAIL',
               idToken: activeIdToken,
-              continueUrl: 'https://notion-f316c.firebaseapp.com',
+              continueUrl: `${getAppOrigin(req.nextUrl?.origin)}/client-portal/login`,
             }),
           }
         );

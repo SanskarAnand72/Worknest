@@ -15,6 +15,7 @@ import {
   getClientFromCloud,
 } from '@/lib/firestoreCloudSync';
 import { ClientPortalUser } from '@/types/revrecovery';
+import { getClientPortalLoginUrl } from '@/lib/domainConfig';
 
 /**
  * POST /api/client-portal/create-access
@@ -304,9 +305,8 @@ export async function POST(req: NextRequest) {
     markEmailVerified(normalizedEmail);
     registerClient(targetClient, company);
 
-    // 6. Generate Direct Portal Login URL
-    const origin = req.nextUrl?.origin || 'https://worknest-seven-rosy.vercel.app';
-    const portalUrl = `${origin}/client-portal/login?email=${encodeURIComponent(normalizedEmail)}&clientId=${encodeURIComponent(targetClient.id)}`;
+    // 6. Generate Direct Portal Login URL using canonical production domain
+    const portalUrl = getClientPortalLoginUrl(normalizedEmail, targetClient.id, req.nextUrl?.origin);
 
     return NextResponse.json({
       success: true,

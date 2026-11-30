@@ -40,6 +40,7 @@ import {
   deleteEntityFromRevDB,
 } from '@/lib/revrecoveryStorage';
 import { generateId } from '@/lib/utils';
+import { getClientPortalLoginUrl, getAppOrigin } from '@/lib/domainConfig';
 
 interface RevRecoveryState {
   isInitialized: boolean;
@@ -1272,8 +1273,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       });
     }
 
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-    const inviteLink = `${origin}/client-portal/login?email=${encodeURIComponent(newUser.email)}&clientId=${clientId}`;
+    const inviteLink = getClientPortalLoginUrl(newUser.email, clientId);
     return { user: newUser, inviteLink };
   },
 
@@ -1296,8 +1296,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       await get().updateClient(client.id, { portalAccessStatus: 'Invitation Pending' });
     }
 
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
-    const inviteLink = `${origin}/client-portal/login?email=${encodeURIComponent(user.email)}&clientId=${user.clientId}`;
+    const inviteLink = getClientPortalLoginUrl(user.email, user.clientId);
     return { inviteLink };
   },
 
@@ -2332,7 +2331,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     set({ teamMembers: updated });
     await saveEntityToRevDB('teamMembers', newMember);
 
-    const baseUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+    const baseUrl = getAppOrigin();
     const inviteLink = `${baseUrl}/invite?token=${inviteToken}&email=${encodeURIComponent(newMember.email)}&role=${newMember.role}`;
 
     return { member: newMember, inviteLink };
@@ -2386,7 +2385,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const updatedMember = { ...member, inviteToken: token, invitedAt: Date.now() };
     await saveEntityToRevDB('teamMembers', updatedMember);
     set({ teamMembers: get().teamMembers.map((m) => (m.id === id ? updatedMember : m)) });
-    const baseUrl = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+    const baseUrl = getAppOrigin();
     return { inviteLink: `${baseUrl}/invite?token=${token}&email=${encodeURIComponent(member.email)}&role=${member.role}` };
   },
 
