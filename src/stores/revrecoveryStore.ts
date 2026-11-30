@@ -129,7 +129,7 @@ interface RevRecoveryState {
 
   // Client Actions
   addClient: (data: Partial<Client>) => Promise<Client>;
-  updateClient: (id: string, updates: Partial<Client>) => Promise<void>;
+  updateClient: (id: string, updates: Partial<Client>, skipCloudSync?: boolean) => Promise<void>;
   updateClientOperationalMetrics: (clientId: string, metrics: Partial<ClientOperationalMetrics>) => Promise<void>;
   archiveClient: (id: string) => Promise<void>;
   restoreClient: (id: string) => Promise<void>;
@@ -492,8 +492,22 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       const existingClients = get().clients;
       const index = existingClients.findIndex((c) => c.id === client.id);
       if (index >= 0) {
+        const existing = existingClients[index];
+        // Protect existing operational metrics if incoming client has zero/empty metrics
+        let mergedMetrics = client.operationalMetrics || existing.operationalMetrics;
+        if (existing.operationalMetrics && client.operationalMetrics) {
+          const existingNonZero = Object.values(existing.operationalMetrics).some(
+            (v) => typeof v === 'number' && v > 0
+          );
+          const incomingNonZero = Object.values(client.operationalMetrics).some(
+            (v) => typeof v === 'number' && v > 0
+          );
+          if (existingNonZero && !incomingNonZero && (existing.updatedAt || 0) >= (client.updatedAt || 0)) {
+            mergedMetrics = existing.operationalMetrics;
+          }
+        }
         const updated = [...existingClients];
-        updated[index] = { ...updated[index], ...client };
+        updated[index] = { ...existing, ...client, operationalMetrics: mergedMetrics };
         set({ clients: updated });
       } else {
         set({ clients: [...existingClients, client] });
@@ -528,12 +542,24 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       } else if (email) {
         url += `&email=${encodeURIComponent(email)}`;
       }
+
+      // Add since timestamp if client already has updatedAt in store
+      const currentClient = get().clients.find((c) => c.id === clientId);
+      if (currentClient?.updatedAt) {
+        url += `&since=${currentClient.updatedAt}`;
+      }
+
       const res = await fetch(url);
       if (res.status === 403) {
         return { user: { status: 'revoked' } };
       }
       if (res.ok) {
         const data = await res.json();
+        // If data is unchanged, skip hydration to avoid store thrashing or re-renders
+        if (data.unchanged) {
+          return data;
+        }
+
         if (data.success && data.client) {
           const clientToHydrate = {
             ...data.client,
@@ -1135,7 +1161,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       updatedAt: Date.now(),
     };
 
-    await get().updateClient(clientId, { operationalMetrics: updatedMetrics });
+    await get().updateClient(clientId, { operationalMetrics: updatedMetrics }, true);
 
     // Explicitly verify and sync operational metrics to Cloud Firestore
     const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined' && !(typeof process !== 'undefined' && process.env.VITEST);
@@ -1169,7 +1195,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     }
   },
 
-  updateClient: async (id, updates) => {
+  updateClient: async (id, updates, skipCloudSync = false) => {
     const updated = get().clients.map((c) =>
       c.id === id ? { ...c, ...updates, updatedAt: Date.now() } : c
     );
@@ -1180,7 +1206,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
 
       // Persist client and company to Cloud Firestore via synchronization API
       const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined' && !(typeof process !== 'undefined' && process.env.VITEST);
-      if (isBrowser) {
+      if (isBrowser && !skipCloudSync) {
         try {
           const company = get().companies.find((comp) => comp.id === target.companyId);
           await fetch('/api/client-portal/sync', {

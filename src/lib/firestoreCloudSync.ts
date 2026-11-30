@@ -237,6 +237,19 @@ export function objToDocumentFields(obj: Record<string, any>): Record<string, an
   return fields;
 }
 
+// Circuit breaker to protect Firebase Firestore quota from infinite retry storms or 429 errors
+let firestoreQuotaCircuitBreakerUntil = 0;
+
+export function isFirestoreQuotaThrottled(): boolean {
+  return Date.now() < firestoreQuotaCircuitBreakerUntil;
+}
+
+export function recordFirestoreQuotaExceeded(): void {
+  // Back off Firestore REST requests for 60 seconds
+  firestoreQuotaCircuitBreakerUntil = Date.now() + 60_000;
+  console.warn('[Firestore] Quota limit detected. Activating 60-second circuit breaker. Serving from persistent store.');
+}
+
 /**
  * Gets a valid Firebase Auth ID Token for Cloud Firestore REST requests
  */
@@ -284,6 +297,10 @@ export async function saveDocToFirestore(
   data: Record<string, any>,
   workspaceId: string = 'ws-main'
 ): Promise<boolean> {
+  if (isFirestoreQuotaThrottled()) {
+    return false;
+  }
+
   const idToken = await getCloudAuthToken();
   if (!idToken) return false;
 
@@ -300,9 +317,24 @@ export async function saveDocToFirestore(
       body: JSON.stringify({ fields }),
     });
 
+    if (res.status === 401) {
+      cachedToken = null;
+      tokenExpiresAt = 0;
+      return false;
+    }
+
+    if (res.status === 429) {
+      recordFirestoreQuotaExceeded();
+      return false;
+    }
+
     if (!res.ok) {
-      const errText = await res.text();
-      console.warn(`Firestore write failed on ${collectionName}/${docId} (${res.status}):`, errText);
+      const errText = await res.text().catch(() => '');
+      if (errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota exceeded')) {
+        recordFirestoreQuotaExceeded();
+      } else {
+        console.warn(`Firestore write failed on ${collectionName}/${docId} (${res.status}):`, errText);
+      }
       return false;
     }
 
@@ -321,6 +353,10 @@ export async function getDocFromFirestore(
   docId: string,
   workspaceId: string = 'ws-main'
 ): Promise<Record<string, any> | null> {
+  if (isFirestoreQuotaThrottled()) {
+    return null;
+  }
+
   const idToken = await getCloudAuthToken();
   if (!idToken) return null;
 
@@ -333,9 +369,26 @@ export async function getDocFromFirestore(
       },
     });
 
+    if (res.status === 401) {
+      cachedToken = null;
+      tokenExpiresAt = 0;
+      return null;
+    }
+
     if (res.status === 404) return null;
+
+    if (res.status === 429) {
+      recordFirestoreQuotaExceeded();
+      return null;
+    }
+
     if (!res.ok) {
-      console.warn(`Firestore read failed on ${collectionName}/${docId} (${res.status})`);
+      const errText = await res.text().catch(() => '');
+      if (errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota exceeded')) {
+        recordFirestoreQuotaExceeded();
+      } else {
+        console.warn(`Firestore read failed on ${collectionName}/${docId} (${res.status})`);
+      }
       return null;
     }
 
@@ -495,35 +548,60 @@ export async function saveClientToCloud(
   return clientSaved;
 }
 
+const clientFetchTimestamps = new Map<string, number>();
+const CLIENT_CLOUD_REFRESH_INTERVAL_MS = 60000;
+
 /**
- * Fetches a client and associated company from Cloud Firestore or resilient persistent store
+ * Fetches a client and associated company from Cloud Firestore or resilient persistent store.
+ * Optimized with smart in-memory caching to operate within Firebase Spark free tier limits.
  */
 export async function getClientFromCloud(
   clientId: string,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  forceRefresh: boolean = false
 ): Promise<{ client: Client | null; company: Company | null }> {
   if (!clientId) return { client: null, company: null };
 
-  let client: Client | null = null;
-  let company: Company | null = null;
-
-  // 1. Check Cloud Firestore
-  try {
-    const rawClient = await getDocFromFirestore('clients', clientId, workspaceId);
-    if (rawClient) {
-      client = rawClient as Client;
-    }
-  } catch (err) {
-    console.warn('Notice reading client from Firestore:', err);
+  const store = loadPersistentStore();
+  let client: Client | null = store.clients[clientId] || null;
+  if (!client) {
+    const found = Object.values(store.clients).find(
+      (c) => c.id.toLowerCase() === clientId.toLowerCase()
+    );
+    if (found) client = found;
   }
 
-  // 2. Fall back to resilient persistent store if Firestore read returned null (e.g. 429 quota exceeded)
+  let company: Company | null =
+    client && client.companyId ? store.companies[client.companyId] || null : null;
+
+  const cacheKey = clientId.toLowerCase().trim();
+  const lastFetch = clientFetchTimestamps.get(cacheKey) || 0;
+  const isFresh = Date.now() - lastFetch < CLIENT_CLOUD_REFRESH_INTERVAL_MS;
+
+  // 1. Serve immediately from persistent store if fresh or if quota circuit breaker is active (0 Firestore reads)
+  if (client && company && !forceRefresh && (isFresh || isFirestoreQuotaThrottled())) {
+    return { client, company };
+  }
+
+  // 2. Query Cloud Firestore only if not quota throttled
+  if (!isFirestoreQuotaThrottled()) {
+    try {
+      const rawClient = await getDocFromFirestore('clients', clientId, workspaceId);
+      clientFetchTimestamps.set(cacheKey, Date.now());
+      if (rawClient) {
+        client = rawClient as Client;
+        store.clients[client.id] = client;
+      }
+    } catch (err) {
+      console.warn('Notice reading client from Firestore:', err);
+    }
+  }
+
+  // 3. Fall back to resilient persistent store if Firestore read returned null / 429
   if (!client) {
-    const store = loadPersistentStore();
     if (store.clients[clientId]) {
       client = store.clients[clientId];
     } else {
-      // Case-insensitive lookup
       const foundClient = Object.values(store.clients).find(
         (c) => c.id.toLowerCase() === clientId.toLowerCase()
       );
@@ -532,18 +610,22 @@ export async function getClientFromCloud(
   }
 
   if (client && client.companyId) {
-    try {
-      const rawCompany = await getDocFromFirestore('companies', client.companyId, workspaceId);
-      if (rawCompany) {
-        company = rawCompany as Company;
+    if (!company || forceRefresh) {
+      if (!isFirestoreQuotaThrottled()) {
+        try {
+          const rawCompany = await getDocFromFirestore('companies', client.companyId, workspaceId);
+          if (rawCompany) {
+            company = rawCompany as Company;
+            store.companies[company.id] = company;
+          }
+        } catch (err) {
+          console.warn('Notice reading company from Firestore:', err);
+        }
       }
-    } catch (err) {
-      console.warn('Notice reading company from Firestore:', err);
-    }
 
-    if (!company) {
-      const store = loadPersistentStore();
-      company = store.companies[client.companyId] || null;
+      if (!company) {
+        company = store.companies[client.companyId] || null;
+      }
     }
   }
 
@@ -573,16 +655,27 @@ export async function saveCompanyToCloud(
  */
 export async function getCompanyFromCloud(
   companyId: string,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  forceRefresh: boolean = false
 ): Promise<Company | null> {
   if (!companyId) return null;
 
-  try {
-    const raw = await getDocFromFirestore('companies', companyId, workspaceId);
-    if (raw) return raw as Company;
-  } catch (e) { }
-
   const store = loadPersistentStore();
+  if (store.companies[companyId] && !forceRefresh) {
+    return store.companies[companyId];
+  }
+
+  if (!isFirestoreQuotaThrottled()) {
+    try {
+      const raw = await getDocFromFirestore('companies', companyId, workspaceId);
+      if (raw) {
+        const comp = raw as Company;
+        store.companies[comp.id] = comp;
+        return comp;
+      }
+    } catch (e) { }
+  }
+
   return store.companies[companyId] || null;
 }
 
@@ -657,54 +750,61 @@ export async function saveClientAuthMappingToCloud(
 }
 
 /**
- * Looks up client authorization mapping by Firebase Auth UID from Cloud Firestore or persistent store
+ * Looks up client authorization mapping by Firebase Auth UID from persistent store or Cloud Firestore
  */
 export async function getClientAuthMappingByUid(
   uid: string,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  forceRefresh: boolean = false
 ): Promise<ClientAuthMapping | null> {
   if (!uid) return null;
   const trimmedUid = uid.trim();
+  const store = loadPersistentStore();
 
-  // 1. Check Cloud Firestore clientAuthMappings
+  // 1. Check resilient persistent store first (0 Firestore reads)
+  if (!forceRefresh) {
+    if (store.mappings[trimmedUid]) {
+      return store.mappings[trimmedUid];
+    }
+    const matchingUser = Object.values(store.users).find((u) => u.firebaseUid === trimmedUid);
+    if (matchingUser) {
+      return {
+        uid: trimmedUid,
+        firebaseUid: trimmedUid,
+        email: matchingUser.email,
+        clientId: matchingUser.clientId,
+        clientName: matchingUser.clientName,
+        role: matchingUser.role,
+        status: matchingUser.status,
+      };
+    }
+  }
+
+  if (isFirestoreQuotaThrottled()) {
+    return store.mappings[trimmedUid] || null;
+  }
+
+  // 2. Check Cloud Firestore clientAuthMappings
   try {
     const rawMapping = await getDocFromFirestore('clientAuthMappings', trimmedUid, workspaceId);
-    if (rawMapping) return rawMapping as ClientAuthMapping;
+    if (rawMapping) {
+      const mapping = rawMapping as ClientAuthMapping;
+      store.mappings[trimmedUid] = mapping;
+      return mapping;
+    }
   } catch (e) { }
 
-  // 2. Check clientPortalUsers/uid_<uid>
+  // 3. Check clientPortalUsers/uid_<uid>
   try {
     const rawClientPortalUser = await getDocFromFirestore('clientPortalUsers', 'uid_' + trimmedUid, workspaceId);
-    if (rawClientPortalUser) return rawClientPortalUser as ClientAuthMapping;
+    if (rawClientPortalUser) {
+      const mapping = rawClientPortalUser as ClientAuthMapping;
+      store.mappings[trimmedUid] = mapping;
+      return mapping;
+    }
   } catch (e) { }
 
-  // 3. Check portalUsers/uid_<uid>
-  try {
-    const rawUidUser = await getDocFromFirestore('portalUsers', 'uid_' + trimmedUid, workspaceId);
-    if (rawUidUser) return rawUidUser as ClientAuthMapping;
-  } catch (e) { }
-
-  // 4. Fall back to resilient persistent store
-  const store = loadPersistentStore();
-  if (store.mappings[trimmedUid]) {
-    return store.mappings[trimmedUid];
-  }
-
-  // 5. Look for user matching this firebaseUid
-  const matchingUser = Object.values(store.users).find((u) => u.firebaseUid === trimmedUid);
-  if (matchingUser) {
-    return {
-      uid: trimmedUid,
-      firebaseUid: trimmedUid,
-      email: matchingUser.email,
-      clientId: matchingUser.clientId,
-      clientName: matchingUser.clientName,
-      role: matchingUser.role,
-      status: matchingUser.status,
-    };
-  }
-
-  return null;
+  return store.mappings[trimmedUid] || null;
 }
 
 /**
@@ -772,39 +872,53 @@ export async function savePortalUserToCloud(
 }
 
 /**
- * Reads a client portal user permanently from Cloud Firestore or resilient persistent store by email
+ * Reads a client portal user permanently from resilient persistent store or Cloud Firestore by email
  */
 export async function getPortalUserFromCloud(
   email: string,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  forceRefresh: boolean = false
 ): Promise<ClientPortalUser | null> {
   if (!email) return null;
   const normalizedEmail = email.toLowerCase().trim();
   const docId = 'user_' + normalizedEmail.replace(/[^a-zA-Z0-9_]/g, '_');
 
-  // 1. Check Cloud Firestore clientPortalUsers (matches firestore.rules line 184)
-  try {
-    const rawClientPortalUser = await getDocFromFirestore('clientPortalUsers', docId, workspaceId);
-    if (rawClientPortalUser) return rawClientPortalUser as ClientPortalUser;
-  } catch (e) { }
-
-  // 2. Check Cloud Firestore portalUsers (backward compatibility)
-  try {
-    const raw = await getDocFromFirestore('portalUsers', docId, workspaceId);
-    if (raw) return raw as ClientPortalUser;
-  } catch (e) { }
-
-  // 3. Fall back to resilient persistent store if Firestore read returned null / 429 quota exceeded
   const store = loadPersistentStore();
-  if (store.users[normalizedEmail]) {
-    return store.users[normalizedEmail];
+
+  // 1. Check persistent store first (0 Firestore reads)
+  if (!forceRefresh) {
+    if (store.users[normalizedEmail]) {
+      return store.users[normalizedEmail];
+    }
+    const matching = Object.values(store.users).find((u) => u.email.toLowerCase().trim() === normalizedEmail);
+    if (matching) return matching;
   }
 
-  // Check if any user in store has matching email
-  const matching = Object.values(store.users).find((u) => u.email.toLowerCase().trim() === normalizedEmail);
-  if (matching) return matching;
+  if (isFirestoreQuotaThrottled()) {
+    return store.users[normalizedEmail] || null;
+  }
 
-  return null;
+  // 2. Check Cloud Firestore clientPortalUsers
+  try {
+    const rawClientPortalUser = await getDocFromFirestore('clientPortalUsers', docId, workspaceId);
+    if (rawClientPortalUser) {
+      const user = rawClientPortalUser as ClientPortalUser;
+      store.users[normalizedEmail] = user;
+      return user;
+    }
+  } catch (e) { }
+
+  // 3. Check Cloud Firestore portalUsers
+  try {
+    const raw = await getDocFromFirestore('portalUsers', docId, workspaceId);
+    if (raw) {
+      const user = raw as ClientPortalUser;
+      store.users[normalizedEmail] = user;
+      return user;
+    }
+  } catch (e) { }
+
+  return store.users[normalizedEmail] || null;
 }
 
 /**
@@ -875,24 +989,32 @@ export async function getDirectLinkFromCloudByHash(
   if (!tokenHash) return null;
   const trimmed = tokenHash.trim();
 
-  // 1. Check Cloud Firestore clientDirectLinks
-  try {
-    const rawLink = await getDocFromFirestore('clientDirectLinks', trimmed, workspaceId);
-    if (rawLink) return rawLink as ClientDirectAccessLink;
-  } catch (e) {}
-
-  // 2. Fall back to resilient persistent store
+  // 1. Check resilient persistent store first (0 Firestore reads)
   const store = loadPersistentStore();
   if (store.directLinks && store.directLinks[trimmed]) {
     return store.directLinks[trimmed];
   }
 
-  // Check if any client has this directAccessLink
   for (const c of Object.values(store.clients)) {
     if (c.directAccessLink && c.directAccessLink.tokenHash === trimmed) {
       return c.directAccessLink;
     }
   }
+
+  if (isFirestoreQuotaThrottled()) {
+    return null;
+  }
+
+  // 2. Fall back to Cloud Firestore clientDirectLinks
+  try {
+    const rawLink = await getDocFromFirestore('clientDirectLinks', trimmed, workspaceId);
+    if (rawLink) {
+      const link = rawLink as ClientDirectAccessLink;
+      if (!store.directLinks) store.directLinks = {};
+      store.directLinks[trimmed] = link;
+      return link;
+    }
+  } catch (e) {}
 
   return null;
 }
@@ -906,15 +1028,7 @@ export async function getDirectLinkFromCloudByClient(
 ): Promise<ClientDirectAccessLink | null> {
   if (!clientId) return null;
 
-  // 1. Check client record from cloud
-  try {
-    const { client } = await getClientFromCloud(clientId, workspaceId);
-    if (client?.directAccessLink) {
-      return client.directAccessLink;
-    }
-  } catch (e) {}
-
-  // 2. Fall back to persistent store
+  // 1. Check persistent store first (0 Firestore reads)
   const store = loadPersistentStore();
   if (store.clients[clientId]?.directAccessLink) {
     return store.clients[clientId].directAccessLink;
@@ -924,6 +1038,14 @@ export async function getDirectLinkFromCloudByClient(
     const found = Object.values(store.directLinks).find((l) => l.clientId === clientId && l.status !== 'revoked');
     if (found) return found;
   }
+
+  // 2. Check client record from cloud (uses cached getClientFromCloud)
+  try {
+    const { client } = await getClientFromCloud(clientId, workspaceId);
+    if (client?.directAccessLink) {
+      return client.directAccessLink;
+    }
+  } catch (e) {}
 
   return null;
 }

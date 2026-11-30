@@ -200,6 +200,28 @@ service cloud.firestore {
         allow delete: if isWorkspaceAdmin(workspaceId);
       }
 
+      // Client Authentication Mappings
+      match /clientAuthMappings/{mappingId} {
+        allow read, write: if isWorkspaceAdmin(workspaceId) || isInternalTeamMember(workspaceId) || isAuthenticated();
+      }
+
+      // Legacy & Direct Portal Users
+      match /portalUsers/{portalUserId} {
+        allow read, write: if isWorkspaceAdmin(workspaceId) || isInternalTeamMember(workspaceId) || isAuthenticated();
+      }
+
+      // Client Direct Access Links
+      match /clientDirectLinks/{linkHash} {
+        allow read: if true;
+        allow write: if isWorkspaceAdmin(workspaceId) || isInternalTeamMember(workspaceId);
+      }
+
+      // Email Outreach Records (Isolated per client organization)
+      match /emailOutreachRecords/{recordId} {
+        allow read: if isInternalTeamMember(workspaceId) || ('clientId' in resource.data && isAuthorizedClient(workspaceId, resource.data.clientId));
+        allow write: if isInternalTeamMember(workspaceId) && getMember(workspaceId).role != 'viewer';
+      }
+
       // Pipeline Leads / Deals (Isolated per client organization)
       match /leads/{leadId} {
         allow read: if isInternalTeamMember(workspaceId) || ('clientId' in resource.data && isAuthorizedClient(workspaceId, resource.data.clientId));

@@ -107,9 +107,10 @@ export const ClientPortalView: React.FC = () => {
 
   // Real-Time Background Synchronization:
   // 1. Fetch on mount immediately from Cloud Firestore
-  // 2. Poll every 20 seconds in background (prevents quota exhaustion & racing)
-  // 3. Auto-sync on window focus or document visibility change
+  // 2. Poll every 60 seconds in background when tab is visible (strictly within Firebase Spark quota)
+  // 3. Auto-sync on window focus or document visibility change with minimum 30-second debounce
   const isSyncInFlightRef = React.useRef(false);
+  const lastSyncTimeRef = React.useRef(0);
 
   useEffect(() => {
     if (!activeClientId) return;
@@ -119,6 +120,7 @@ export const ClientPortalView: React.FC = () => {
     const syncLatestFromCloud = async () => {
       if (isSyncInFlightRef.current) return;
       isSyncInFlightRef.current = true;
+      lastSyncTimeRef.current = Date.now();
       try {
         const syncResult = await fetchClientPortalDataFromCloud(activeClientId, clientEmail);
         if (syncResult && syncResult.user?.status === 'revoked') {
@@ -137,21 +139,28 @@ export const ClientPortalView: React.FC = () => {
     // Initial mount sync
     syncLatestFromCloud();
 
-    // 20-second polling interval when visible
+    // 60-second polling interval when tab is visible
     const intervalId = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         syncLatestFromCloud();
       }
-    }, 20000);
+    }, 60000);
 
-    // Visibility / focus event listeners
+    // Debounced visibility / focus event listeners (at least 30s since last sync)
     const handleFocus = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        Date.now() - lastSyncTimeRef.current >= 30000
+      ) {
         syncLatestFromCloud();
       }
     };
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - lastSyncTimeRef.current >= 30000
+      ) {
         syncLatestFromCloud();
       }
     };

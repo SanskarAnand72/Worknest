@@ -32,9 +32,9 @@ import {
   deleteEmailRecordFromRegistry,
 } from '@/lib/invitationRegistry';
 
-// In-memory sync cache with 15s TTL to protect Cloud Firestore quota and eliminate polling races
+// In-memory sync cache with 60s TTL to protect Cloud Firestore quota and eliminate polling races
 const syncCache = new Map<string, { data: any; timestamp: number }>();
-const SYNC_CACHE_TTL_MS = 15000;
+const SYNC_CACHE_TTL_MS = 60000;
 
 function invalidateSyncCache(clientId?: string) {
   if (clientId) {
@@ -56,6 +56,9 @@ export async function GET(req: NextRequest) {
     const email = searchParams.get('email') || searchParams.get('userEmail');
     const directToken = searchParams.get('token') || searchParams.get('directToken');
     const directTokenHash = searchParams.get('tokenHash');
+    const sinceParam = searchParams.get('since');
+    const since = sinceParam ? Number(sinceParam) : 0;
+    const forceRefresh = req.headers.get('x-force-refresh') === 'true';
 
     if (!clientId) {
       return NextResponse.json(
@@ -124,15 +127,22 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Check fast cache first to protect quota across multi-device / multi-tab polling
+    // Check fast cache first to protect quota across multi-device / multi-tab polling (0 Firestore reads)
     const cacheKey = clientId.toLowerCase().trim();
     const cached = syncCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < SYNC_CACHE_TTL_MS && !req.headers.get('x-force-refresh')) {
+    if (cached && Date.now() - cached.timestamp < SYNC_CACHE_TTL_MS && !forceRefresh) {
+      if (since && cached.data.client?.updatedAt && cached.data.client.updatedAt <= since) {
+        return NextResponse.json({
+          success: true,
+          unchanged: true,
+          syncedAt: Date.now(),
+        });
+      }
       return NextResponse.json(cached.data);
     }
 
-    // 1. Fetch latest client & company record from Cloud Firestore
-    let { client, company } = await getClientFromCloud(clientId);
+    // 1. Fetch latest client & company record from Cloud Firestore (or cached store)
+    let { client, company } = await getClientFromCloud(clientId, 'ws-main', forceRefresh);
 
     // 2. Fall back to registry or persistent store if Cloud Firestore record is not yet created or 429
     if (!client) {
@@ -265,6 +275,15 @@ export async function GET(req: NextRequest) {
     };
 
     syncCache.set(cacheKey, { data: payload, timestamp: Date.now() });
+
+    if (since && client.updatedAt && client.updatedAt <= since && !forceRefresh) {
+      return NextResponse.json({
+        success: true,
+        unchanged: true,
+        syncedAt: Date.now(),
+      });
+    }
+
     return NextResponse.json(payload);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Server error fetching client sync data';
