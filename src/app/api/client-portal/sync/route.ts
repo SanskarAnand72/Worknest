@@ -131,7 +131,8 @@ export async function GET(req: NextRequest) {
     const cacheKey = clientId.toLowerCase().trim();
     const cached = syncCache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < SYNC_CACHE_TTL_MS && !forceRefresh) {
-      if (since && cached.data.client?.updatedAt && cached.data.client.updatedAt <= since) {
+      const cachedUpdated = cached.data.client?.updatedAt || cached.data.syncedAt || 0;
+      if (since && cachedUpdated && cachedUpdated <= since) {
         return NextResponse.json({
           success: true,
           unchanged: true,
@@ -241,6 +242,8 @@ export async function GET(req: NextRequest) {
       ...r,
     }));
 
+    const clientUpdated = client.updatedAt || client.createdAt || 1796030000000;
+
     const payload = {
       success: true,
       client: {
@@ -251,7 +254,7 @@ export async function GET(req: NextRequest) {
         portalAccessStatus: client.portalAccessStatus,
         portalSettings: client.portalSettings,
         operationalMetrics: sanitizedMetrics,
-        updatedAt: client.updatedAt,
+        updatedAt: clientUpdated,
       },
       metrics: sanitizedMetrics,
       data: {
@@ -276,7 +279,7 @@ export async function GET(req: NextRequest) {
 
     syncCache.set(cacheKey, { data: payload, timestamp: Date.now() });
 
-    if (since && client.updatedAt && client.updatedAt <= since && !forceRefresh) {
+    if (since && clientUpdated && clientUpdated <= since && !forceRefresh) {
       return NextResponse.json({
         success: true,
         unchanged: true,
