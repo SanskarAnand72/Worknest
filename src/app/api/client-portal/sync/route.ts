@@ -127,10 +127,13 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    // Check fast cache first to protect quota across multi-device / multi-tab polling (0 Firestore reads)
+    // Check fast cache first to protect quota across multi-device / multi-tab polling
+    // Only return cached unchanged response if cache was refreshed within the last 10 seconds
+    // to ensure updates made on another server instance are detected promptly.
     const cacheKey = clientId.toLowerCase().trim();
     const cached = syncCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < SYNC_CACHE_TTL_MS && !forceRefresh) {
+    const CACHE_FRESH_THRESHOLD_MS = 10000;
+    if (cached && Date.now() - cached.timestamp < CACHE_FRESH_THRESHOLD_MS && !forceRefresh) {
       const cachedUpdated = cached.data.client?.updatedAt || cached.data.syncedAt || 0;
       if (since && cachedUpdated && cachedUpdated <= since) {
         return NextResponse.json({
@@ -142,8 +145,8 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(cached.data);
     }
 
-    // 1. Fetch latest client & company record from Cloud Firestore (or cached store)
-    let { client, company } = await getClientFromCloud(clientId, 'ws-main', forceRefresh);
+    // 1. Fetch latest authoritative client & company record from Cloud Firestore
+    let { client, company, quotaExceeded: cloudQuotaExceeded } = await getClientFromCloud(clientId, 'ws-main', true);
 
     // 2. Fall back to registry or persistent store if Cloud Firestore record is not yet created or 429
     if (!client) {
@@ -186,8 +189,19 @@ export async function GET(req: NextRequest) {
     }
 
     if (!client) {
+      if (cloudQuotaExceeded) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Cloud database daily usage limit exceeded or rate-limited. Please wait a moment and try again.',
+            code: 'QUOTA_EXCEEDED',
+          },
+          { status: 429 }
+        );
+      }
+
       return NextResponse.json(
-        { success: false, error: `Client account "${clientId}" not found in cloud database.` },
+        { success: false, error: `Client account "${clientId}" not found in cloud database.`, code: 'CLIENT_NOT_FOUND' },
         { status: 404 }
       );
     }

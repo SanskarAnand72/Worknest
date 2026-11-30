@@ -361,6 +361,16 @@ export async function POST(req: NextRequest) {
             }
           );
           const signInData = await signInRes.json();
+          if (signInRes.status === 429 || signInData.error?.message === 'TOO_MANY_ATTEMPTS_TRY_LATER') {
+            return NextResponse.json(
+              {
+                success: false,
+                error: 'Too many authentication attempts or Firebase Auth rate limit reached. Please wait a moment before trying again.',
+                code: 'QUOTA_EXCEEDED',
+              },
+              { status: 429 }
+            );
+          }
           if (signInRes.ok && signInData.idToken) {
             firebaseAuthSuccess = true;
             firebaseAuthUserData = signInData;
@@ -370,13 +380,17 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // 1. Resolve client record from memory, cloud database, or bundled store
+      // 1. Resolve client record from cloud database, memory, or bundled store
+      const { getClientFromCloud } = await import('@/lib/firestoreCloudSync');
       let client = reg.clients.get(targetClientId);
+      let cloudQuotaExceeded = false;
       if (!client) {
-        const cloudData = await getClientFromCloud(targetClientId);
+        const cloudData = await getClientFromCloud(targetClientId, 'ws-main', true);
         if (cloudData.client) {
           client = cloudData.client;
           registerClient(cloudData.client, cloudData.company || undefined);
+        } else if (cloudData.quotaExceeded) {
+          cloudQuotaExceeded = true;
         }
       }
 
@@ -482,10 +496,22 @@ export async function POST(req: NextRequest) {
       }
 
       if (!client) {
+        if (cloudQuotaExceeded) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: 'Firebase database daily quota or rate limit exceeded. Please try again shortly or contact support.',
+              code: 'QUOTA_EXCEEDED',
+            },
+            { status: 429 }
+          );
+        }
+
         return NextResponse.json(
           {
             success: false,
             error: `Access Denied: Client ID "${targetClientId}" was not found. Please verify your Client ID or contact your account administrator.`,
+            code: 'CLIENT_NOT_FOUND',
           },
           { status: 404 }
         );

@@ -239,15 +239,23 @@ export function objToDocumentFields(obj: Record<string, any>): Record<string, an
 
 // Circuit breaker to protect Firebase Firestore quota from infinite retry storms or 429 errors
 let firestoreQuotaCircuitBreakerUntil = 0;
+let lastFirestoreErrorCode: number | null = null;
+let lastFirestoreErrorMessage: string | null = null;
 
 export function isFirestoreQuotaThrottled(): boolean {
   return Date.now() < firestoreQuotaCircuitBreakerUntil;
 }
 
-export function recordFirestoreQuotaExceeded(): void {
+export function recordFirestoreQuotaExceeded(status = 429, message = 'RESOURCE_EXHAUSTED'): void {
   // Back off Firestore REST requests for 60 seconds
   firestoreQuotaCircuitBreakerUntil = Date.now() + 60_000;
+  lastFirestoreErrorCode = status;
+  lastFirestoreErrorMessage = message;
   console.warn('[Firestore] Quota limit detected. Activating 60-second circuit breaker. Serving from persistent store.');
+}
+
+export function getLastFirestoreError(): { code: number | null; message: string | null } {
+  return { code: lastFirestoreErrorCode, message: lastFirestoreErrorMessage };
 }
 
 /**
@@ -324,23 +332,29 @@ export async function saveDocToFirestore(
     }
 
     if (res.status === 429) {
-      recordFirestoreQuotaExceeded();
+      recordFirestoreQuotaExceeded(429, 'Firestore write quota exceeded (429 RESOURCE_EXHAUSTED).');
       return false;
     }
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       if (errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota exceeded')) {
-        recordFirestoreQuotaExceeded();
+        recordFirestoreQuotaExceeded(429, errText);
       } else {
+        lastFirestoreErrorCode = res.status;
+        lastFirestoreErrorMessage = errText;
         console.warn(`Firestore write failed on ${collectionName}/${docId} (${res.status}):`, errText);
       }
       return false;
     }
 
+    lastFirestoreErrorCode = null;
+    lastFirestoreErrorMessage = null;
     return true;
-  } catch (err) {
+  } catch (err: any) {
     console.error(`Network error writing to ${collectionName}/${docId}:`, err);
+    lastFirestoreErrorCode = 500;
+    lastFirestoreErrorMessage = err?.message || 'Network error writing to Firestore';
     return false;
   }
 }
@@ -375,27 +389,36 @@ export async function getDocFromFirestore(
       return null;
     }
 
-    if (res.status === 404) return null;
+    if (res.status === 404) {
+      lastFirestoreErrorCode = 404;
+      return null;
+    }
 
     if (res.status === 429) {
-      recordFirestoreQuotaExceeded();
+      recordFirestoreQuotaExceeded(429, 'Firestore read quota exceeded (429 RESOURCE_EXHAUSTED).');
       return null;
     }
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       if (errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota exceeded')) {
-        recordFirestoreQuotaExceeded();
+        recordFirestoreQuotaExceeded(429, errText);
       } else {
+        lastFirestoreErrorCode = res.status;
+        lastFirestoreErrorMessage = errText;
         console.warn(`Firestore read failed on ${collectionName}/${docId} (${res.status})`);
       }
       return null;
     }
 
+    lastFirestoreErrorCode = null;
+    lastFirestoreErrorMessage = null;
     const data = await res.json();
     return documentFieldsToObj(data.fields);
-  } catch (err) {
+  } catch (err: any) {
     console.error(`Network error reading from ${collectionName}/${docId}:`, err);
+    lastFirestoreErrorCode = 500;
+    lastFirestoreErrorMessage = err?.message || 'Network error reading from Firestore';
     return null;
   }
 }
@@ -559,7 +582,12 @@ export async function getClientFromCloud(
   clientId: string,
   workspaceId: string = 'ws-main',
   forceRefresh: boolean = false
-): Promise<{ client: Client | null; company: Company | null }> {
+): Promise<{
+  client: Client | null;
+  company: Company | null;
+  quotaExceeded?: boolean;
+  errorCode?: number | null;
+}> {
   if (!clientId) return { client: null, company: null };
 
   const store = loadPersistentStore();
@@ -583,6 +611,9 @@ export async function getClientFromCloud(
     return { client, company };
   }
 
+  let clientQuotaExceeded = false;
+  let clientErrorCode: number | null = null;
+
   // 2. Query Cloud Firestore only if not quota throttled
   if (!isFirestoreQuotaThrottled()) {
     try {
@@ -591,6 +622,12 @@ export async function getClientFromCloud(
       if (rawClient) {
         client = rawClient as Client;
         store.clients[client.id] = client;
+      } else {
+        const lastErr = getLastFirestoreError();
+        clientErrorCode = lastErr.code;
+        if (lastErr.code === 429) {
+          clientQuotaExceeded = true;
+        }
       }
     } catch (err) {
       console.warn('Notice reading client from Firestore:', err);
@@ -629,7 +666,7 @@ export async function getClientFromCloud(
     }
   }
 
-  return { client, company };
+  return { client, company, quotaExceeded: clientQuotaExceeded, errorCode: clientErrorCode };
 }
 
 /**

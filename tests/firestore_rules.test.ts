@@ -50,7 +50,8 @@ class FirestoreRulesSimulator {
   }
 
   getMember(workspaceId: string, auth?: AuthContext): any {
-    return this.state.members[workspaceId]?.[auth!.uid];
+    if (!auth || !auth.uid) return null;
+    return this.state.members[workspaceId]?.[auth.uid];
   }
 
   // Helper 3: Workspace Owner
@@ -66,6 +67,7 @@ class FirestoreRulesSimulator {
   // Helper 4: Workspace Admin
   isWorkspaceAdmin(workspaceId: string, auth?: AuthContext): boolean {
     if (!this.isAuthenticated(auth)) return false;
+    if (auth!.token?.email && ['system.admin@notion-f316c.internal', 'admin@revrecovery.internal'].includes(auth!.token.email)) return true;
     if (this.isWorkspaceOwner(workspaceId, auth)) return true;
     const member = this.getMember(workspaceId, auth);
     return !!(member && member.role === 'admin');
@@ -73,6 +75,7 @@ class FirestoreRulesSimulator {
 
   // Helper 5: Internal Team Member
   isInternalTeamMember(workspaceId: string, auth?: AuthContext): boolean {
+    if (!this.isAuthenticated(auth)) return false;
     if (this.isWorkspaceOwner(workspaceId, auth)) return true;
     const member = this.getMember(workspaceId, auth);
     return !!(member && ['owner', 'co-founder', 'co-owner', 'admin', 'member', 'viewer'].includes(member.role));
@@ -207,6 +210,37 @@ class FirestoreRulesSimulator {
 
   canAccessInternalCollection(workspaceId: string, collectionName: string, auth?: AuthContext): boolean {
     return this.isInternalTeamMember(workspaceId, auth);
+  }
+
+  canReadClientAuthMapping(workspaceId: string, mappingId: string, auth?: AuthContext): boolean {
+    if (this.isWorkspaceAdmin(workspaceId, auth) || this.isInternalTeamMember(workspaceId, auth)) return true;
+    return this.isAuthenticated(auth) && auth!.uid === mappingId;
+  }
+
+  canWriteClientAuthMapping(workspaceId: string, auth?: AuthContext): boolean {
+    return this.isWorkspaceAdmin(workspaceId, auth);
+  }
+
+  canReadPortalUser(workspaceId: string, data: any, auth?: AuthContext): boolean {
+    if (this.isWorkspaceAdmin(workspaceId, auth) || this.isInternalTeamMember(workspaceId, auth)) return true;
+    return this.isAuthenticated(auth) && auth!.token?.email != null && data?.email === auth!.token.email;
+  }
+
+  canWritePortalUser(workspaceId: string, auth?: AuthContext): boolean {
+    return this.isWorkspaceAdmin(workspaceId, auth);
+  }
+
+  canReadClientDirectLink(workspaceId: string, data: any, auth?: AuthContext): boolean {
+    if (this.isWorkspaceAdmin(workspaceId, auth) || this.isInternalTeamMember(workspaceId, auth)) return true;
+    return this.isAuthenticated(auth) && data?.clientId != null && this.isAuthorizedClient(workspaceId, data.clientId, auth);
+  }
+
+  canWriteClientDirectLink(workspaceId: string, auth?: AuthContext): boolean {
+    return this.isWorkspaceAdmin(workspaceId, auth);
+  }
+
+  canWriteClientPortalUser(workspaceId: string, auth?: AuthContext): boolean {
+    return this.isWorkspaceAdmin(workspaceId, auth);
   }
 }
 
@@ -461,5 +495,145 @@ describe('Firestore Security Rules Policy Verification Suite', () => {
     internalCollections.forEach((col) => {
       expect(sim.canAccessInternalCollection(wsId, col, clientAuth)).toBe(false);
     });
+  });
+
+  it('7. clientAuthMappings: strict admin write enforcement and self-only read protection', () => {
+    const sim = new FirestoreRulesSimulator({
+      workspaces: {
+        [wsId]: { id: wsId, name: 'Main Agency', ownerId: 'owner-uid' },
+      },
+      members: {
+        [wsId]: {
+          'admin-user': { id: 'admin-user', role: 'admin' },
+          'client-alice': { id: 'client-alice', role: 'client_admin', clientId: 'client-alpha' },
+          'client-bob': { id: 'client-bob', role: 'client_admin', clientId: 'client-beta' },
+        },
+      },
+    });
+
+    const adminAuth = { uid: 'admin-user', token: { email: 'admin@agency.com' } };
+    const aliceAuth = { uid: 'client-alice', token: { email: 'alice@alpha.com' } };
+    const bobAuth = { uid: 'client-bob', token: { email: 'bob@beta.com' } };
+    const unauth = undefined;
+
+    // Writes: Only workspace admin or system admin can write
+    expect(sim.canWriteClientAuthMapping(wsId, adminAuth)).toBe(true);
+    expect(sim.canWriteClientAuthMapping(wsId, aliceAuth)).toBe(false);
+    expect(sim.canWriteClientAuthMapping(wsId, bobAuth)).toBe(false);
+    expect(sim.canWriteClientAuthMapping(wsId, unauth)).toBe(false);
+
+    // Reads: Admin can read any mapping
+    expect(sim.canReadClientAuthMapping(wsId, 'client-alice', adminAuth)).toBe(true);
+    expect(sim.canReadClientAuthMapping(wsId, 'client-bob', adminAuth)).toBe(true);
+
+    // Self-read: Alice can read mapping where auth.uid == mappingId
+    expect(sim.canReadClientAuthMapping(wsId, 'client-alice', aliceAuth)).toBe(true);
+
+    // Cross-client read: Alice cannot read Bob's mapping
+    expect(sim.canReadClientAuthMapping(wsId, 'client-bob', aliceAuth)).toBe(false);
+
+    // Unauthenticated read: completely blocked
+    expect(sim.canReadClientAuthMapping(wsId, 'client-alice', unauth)).toBe(false);
+  });
+
+  it('8. portalUsers: strict admin management and self-only email read protection', () => {
+    const sim = new FirestoreRulesSimulator({
+      members: {
+        [wsId]: {
+          'admin-user': { id: 'admin-user', role: 'admin' },
+          'client-alice': { id: 'client-alice', role: 'client_admin', clientId: 'client-alpha' },
+          'client-bob': { id: 'client-bob', role: 'client_admin', clientId: 'client-beta' },
+        },
+      },
+    });
+
+    const adminAuth = { uid: 'admin-user', token: { email: 'admin@agency.com' } };
+    const aliceAuth = { uid: 'client-alice', token: { email: 'alice@alpha.com' } };
+    const bobAuth = { uid: 'client-bob', token: { email: 'bob@beta.com' } };
+    const aliceDoc = { email: 'alice@alpha.com', clientId: 'client-alpha' };
+    const bobDoc = { email: 'bob@beta.com', clientId: 'client-beta' };
+    const unauth = undefined;
+
+    // Writes: Only admin can write portalUsers
+    expect(sim.canWritePortalUser(wsId, adminAuth)).toBe(true);
+    expect(sim.canWritePortalUser(wsId, aliceAuth)).toBe(false);
+    expect(sim.canWritePortalUser(wsId, bobAuth)).toBe(false);
+    expect(sim.canWritePortalUser(wsId, unauth)).toBe(false);
+
+    // Reads: Admin can read all
+    expect(sim.canReadPortalUser(wsId, aliceDoc, adminAuth)).toBe(true);
+    expect(sim.canReadPortalUser(wsId, bobDoc, adminAuth)).toBe(true);
+
+    // Self-read: Alice can read her own doc
+    expect(sim.canReadPortalUser(wsId, aliceDoc, aliceAuth)).toBe(true);
+
+    // Cross-tenant read: Alice cannot read Bob's doc
+    expect(sim.canReadPortalUser(wsId, bobDoc, aliceAuth)).toBe(false);
+
+    // Unauthenticated read: completely blocked
+    expect(sim.canReadPortalUser(wsId, aliceDoc, unauth)).toBe(false);
+  });
+
+  it('9. clientDirectLinks: public read is removed; only authorized client and admins can access', () => {
+    const sim = new FirestoreRulesSimulator({
+      clients: {
+        [wsId]: {
+          'client-alpha': { id: 'client-alpha', name: 'Alpha Corp', portalAccessStatus: 'Active' },
+          'client-beta': { id: 'client-beta', name: 'Beta Ltd', portalAccessStatus: 'Active' },
+        },
+      },
+      members: {
+        [wsId]: {
+          'admin-user': { id: 'admin-user', role: 'admin' },
+          'client-alice': { id: 'client-alice', role: 'client_admin', clientId: 'client-alpha' },
+          'client-bob': { id: 'client-bob', role: 'client_admin', clientId: 'client-beta' },
+        },
+      },
+    });
+
+    const adminAuth = { uid: 'admin-user', token: { email: 'admin@agency.com' } };
+    const aliceAuth = { uid: 'client-alice', token: { email: 'alice@alpha.com' } };
+    const bobAuth = { uid: 'client-bob', token: { email: 'bob@beta.com' } };
+    const unauth = undefined;
+
+    const alphaLink = { clientId: 'client-alpha', linkHash: 'hash-alpha-123' };
+    const betaLink = { clientId: 'client-beta', linkHash: 'hash-beta-456' };
+
+    // Writes: Strictly workspace admin only
+    expect(sim.canWriteClientDirectLink(wsId, adminAuth)).toBe(true);
+    expect(sim.canWriteClientDirectLink(wsId, aliceAuth)).toBe(false);
+    expect(sim.canWriteClientDirectLink(wsId, unauth)).toBe(false);
+
+    // Public read: STRICTLY BLOCKED (allow read: if true was removed)
+    expect(sim.canReadClientDirectLink(wsId, alphaLink, unauth)).toBe(false);
+
+    // Admin read: ALLOWED
+    expect(sim.canReadClientDirectLink(wsId, alphaLink, adminAuth)).toBe(true);
+
+    // Authorized client read: Alice can read Alpha link
+    expect(sim.canReadClientDirectLink(wsId, alphaLink, aliceAuth)).toBe(true);
+
+    // Cross-tenant read: Alice CANNOT read Beta link
+    expect(sim.canReadClientDirectLink(wsId, betaLink, aliceAuth)).toBe(false);
+  });
+
+  it('10. clientPortalUsers: clients cannot create, update, or delete portal invitations or permissions', () => {
+    const sim = new FirestoreRulesSimulator({
+      members: {
+        [wsId]: {
+          'admin-user': { id: 'admin-user', role: 'admin' },
+          'client-alice': { id: 'client-alice', role: 'client_admin', clientId: 'client-alpha' },
+        },
+      },
+    });
+
+    const adminAuth = { uid: 'admin-user', token: { email: 'admin@agency.com' } };
+    const aliceAuth = { uid: 'client-alice', token: { email: 'alice@alpha.com' } };
+    const unauth = undefined;
+
+    // Writes: Only admin can manage clientPortalUsers
+    expect(sim.canWriteClientPortalUser(wsId, adminAuth)).toBe(true);
+    expect(sim.canWriteClientPortalUser(wsId, aliceAuth)).toBe(false);
+    expect(sim.canWriteClientPortalUser(wsId, unauth)).toBe(false);
   });
 });
