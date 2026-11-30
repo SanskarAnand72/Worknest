@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useRevRecoveryStore } from '@/stores/revrecoveryStore';
 import {
   Briefcase,
@@ -47,6 +47,9 @@ export const ClientPortalView: React.FC = () => {
   const {
     clients,
     companies,
+    meetings: storeMeetings,
+    leads: storeLeads,
+    activities: storeActivities,
     portalClientId,
     setPortalClientId,
     portalClientUser,
@@ -102,13 +105,63 @@ export const ClientPortalView: React.FC = () => {
     sessionData?.user?.clientId ||
     '';
 
+  // Real-Time Background Synchronization:
+  // 1. Fetch on mount immediately from Cloud Firestore
+  // 2. Poll every 5 seconds in background
+  // 3. Auto-sync on window focus or document visibility change
+  useEffect(() => {
+    if (!activeClientId) return;
+
+    const clientEmail = portalClientUser?.email || sessionData?.user?.email || '';
+
+    const syncLatestFromCloud = async () => {
+      try {
+        await fetchClientPortalDataFromCloud(activeClientId, clientEmail);
+      } catch (err) {
+        // silent background sync failure handling
+      }
+    };
+
+    // Initial mount sync
+    syncLatestFromCloud();
+
+    // 5-second polling interval
+    const intervalId = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        syncLatestFromCloud();
+      }
+    }, 5000);
+
+    // Visibility / focus event listeners
+    const handleFocus = () => syncLatestFromCloud();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        syncLatestFromCloud();
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleFocus);
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
+    return () => {
+      clearInterval(intervalId);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleFocus);
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    };
+  }, [activeClientId, portalClientUser?.email, sessionData?.user?.email, fetchClientPortalDataFromCloud]);
+
   const portalData = useMemo(() => {
     if (!activeClientId) return null;
     return getClientPortalData(activeClientId, portalDateFilter);
-  }, [activeClientId, portalDateFilter, getClientPortalData]);
+  }, [activeClientId, portalDateFilter, getClientPortalData, clients, storeMeetings, storeLeads]);
 
-  const client = portalData?.client || sessionData?.client || null;
+  const client = clients.find((c) => c.id === activeClientId) || portalData?.client || sessionData?.client || null;
   const company =
+    (client?.companyId ? companies.find((comp) => comp.id === client.companyId) : null) ||
     portalData?.company ||
     sessionData?.company ||
     (client
@@ -170,7 +223,8 @@ export const ClientPortalView: React.FC = () => {
     });
   }, [leads, searchQuery, selectedLeadStage]);
 
-  const canEdit = !portalClientUser || portalClientUser.role === 'client_admin';
+  // Client Dashboard is STRICTLY read-only: all editing controls belong in the internal admin panel
+  const canEdit = false;
 
   const handleUpdateTargets = async (newTargets: Record<string, number>) => {
     if (!activeClientId) return;
@@ -525,7 +579,7 @@ export const ClientPortalView: React.FC = () => {
               client={client}
               company={company}
               portalUser={portalClientUser}
-              isClientUser={!canEdit}
+              isClientUser={true}
               onRefreshCloud={handleRefreshCloudData}
               onSignOut={handleSignOut}
               onExitPreview={handleExitPreview}

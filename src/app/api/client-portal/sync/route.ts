@@ -205,6 +205,32 @@ export async function POST(req: NextRequest) {
     }
 
     const reg = ensureRegistryInitialized();
+
+    // 1. Strict Backend Authorization:
+    // Clients have strictly read-only access. Reject any direct mutation request from a client account.
+    const callerEmail = (body.email || req.headers.get('x-user-email') || req.headers.get('x-client-email') || '').trim().toLowerCase();
+    const callerRole = (body.userRole || body.role || req.headers.get('x-user-role') || req.headers.get('x-client-role') || '').trim().toLowerCase();
+    const isClientFlag = body.isClientUser === true || body.isClient === true;
+
+    // Check if caller identity matches an external client portal user
+    const portalUser = callerEmail ? reg.portalUsers.get(callerEmail) : null;
+    const isClientPortalUser = Boolean(
+      portalUser ||
+      callerRole.startsWith('client_') ||
+      isClientFlag ||
+      (callerEmail && Array.from(reg.clients.values()).some((c) => c.contactEmail && c.contactEmail.toLowerCase().trim() === callerEmail))
+    );
+
+    if (isClientPortalUser || callerRole === 'client_admin' || callerRole === 'client_guest') {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Access Denied: Client accounts have strictly read-only access. Only authorized internal team members can modify dashboard metrics, meetings, or campaign data.',
+        },
+        { status: 403 }
+      );
+    }
+
     if (clientPayload) {
       registerClient(clientPayload, companyPayload || undefined);
     }

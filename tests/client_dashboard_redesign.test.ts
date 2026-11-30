@@ -127,8 +127,6 @@ describe('RevRecovery OS - Redesigned Client Dashboard Suite', () => {
         {
           previousDate: '2026-12-01',
           previousTime: '14:00',
-          newDate: '2026-12-05',
-          newTime: '15:30',
           reason: 'Client requested reschedule due to internal conflict',
           rescheduledAt: Date.now(),
         },

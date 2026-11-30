@@ -511,17 +511,24 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
 
   fetchClientPortalDataFromCloud: async (clientId: string, email?: string) => {
     if (!clientId) return null;
-    const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined' && !(typeof process !== 'undefined' && process.env.VITEST);
-    if (!isBrowser) return null;
+    const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined';
+    if (!isBrowser && !(typeof process !== 'undefined' && process.env.VITEST)) return null;
     try {
-      const url = `/api/client-portal/sync?clientId=${encodeURIComponent(clientId)}${email ? `&email=${encodeURIComponent(email)}` : ''}`;
+      const baseUrl = typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'http://localhost:3000';
+      const url = `${baseUrl}/api/client-portal/sync?clientId=${encodeURIComponent(clientId)}${email ? `&email=${encodeURIComponent(email)}` : ''}`;
       const res = await fetch(url);
       if (res.ok) {
         const data = await res.json();
         if (data.success && data.client) {
+          const clientToHydrate = {
+            ...data.client,
+            operationalMetrics: data.metrics || data.client.operationalMetrics,
+          };
           get().hydrateClientPortalSession({
             clientId,
-            client: data.client,
+            client: clientToHydrate,
             company: data.company,
           });
 

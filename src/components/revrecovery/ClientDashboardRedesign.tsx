@@ -211,21 +211,19 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
   const primaryMeetingsCompleted = mCompleted;
   const primaryDealsClosed = dealsClosed;
 
-  // Last updated date display
+  // Last updated date and time display
   const lastUpdatedDisplay = useMemo(() => {
-    if (op.updatedAt) {
-      return new Date(op.updatedAt).toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        year: 'numeric',
-      });
-    }
-    return new Date().toLocaleDateString('en-US', {
+    const ts = op.updatedAt || client?.updatedAt;
+    const dateObj = ts ? new Date(ts) : new Date();
+    return dateObj.toLocaleString('en-US', {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
     });
-  }, [op.updatedAt]);
+  }, [op.updatedAt, client?.updatedAt]);
 
   // =========================================================================
   // UPDATE DASHBOARD MODAL STATE
@@ -264,6 +262,7 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
   });
 
   const handleOpenUpdateModal = () => {
+    if (isClientUser) return;
     setUpdateForm({
       campaignStatus: op.campaignStatus || 'Active',
       reportingPeriod: op.reportingPeriod || 'Current Period',
@@ -297,7 +296,7 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
 
   const handleSaveUpdateForm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!clientId) return;
+    if (isClientUser || !clientId) return;
     setIsSaving(true);
     try {
       // Calculate derived totals to store in operational metrics
@@ -373,6 +372,7 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
   });
 
   const handleOpenAddMeeting = () => {
+    if (isClientUser) return;
     setEditingMeeting(null);
     setMeetingForm({
       prospectName: '',
@@ -387,6 +387,7 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
   };
 
   const handleOpenEditMeeting = (m: Meeting) => {
+    if (isClientUser) return;
     setEditingMeeting(m);
     setMeetingForm({
       prospectName: m.prospectName || m.title || '',
@@ -402,7 +403,7 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
 
   const handleSaveMeeting = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!clientId) return;
+    if (isClientUser || !clientId) return;
     setIsSaving(true);
     try {
       if (editingMeeting) {
@@ -446,6 +447,7 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
 
   // Quick Status Changes: Complete / Cancel / Reschedule
   const handleSetMeetingStatus = async (meetingId: string, status: MeetingOutcome) => {
+    if (isClientUser) return;
     await updateMeeting(meetingId, {
       status,
       outcome: status,
@@ -461,7 +463,7 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
 
   const handleConfirmReschedule = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!reschedulingMeeting) return;
+    if (isClientUser || !reschedulingMeeting) return;
     setIsSaving(true);
     try {
       const history = reschedulingMeeting.rescheduleHistory || [];
@@ -491,7 +493,7 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
   };
 
   const handleDeleteMeetingConfirm = async () => {
-    if (!deleteConfirmMeeting) return;
+    if (isClientUser || !deleteConfirmMeeting) return;
     setIsSaving(true);
     try {
       await deleteMeeting(deleteConfirmMeeting.id);
