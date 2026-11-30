@@ -1,4 +1,5 @@
 import { Client, Company, LeadDeal, Meeting, LeadActivity, EmailOutreachStatsRecord, ClientPortalUser, ClientDirectAccessLink } from '@/types/revrecovery';
+import seedAuthStore from '@/data/client_auth_store.json';
 
 // Safe server-side Node module accessor (prevents webpack browser bundling errors)
 function getNodeFs() {
@@ -69,7 +70,13 @@ function getTmpFilePath(): string {
 
 export function loadPersistentStore(): PersistentAuthStore {
   if (memoryStoreCache) return memoryStoreCache;
-  let data: PersistentAuthStore = { users: {}, clients: {}, companies: {}, mappings: {}, directLinks: {} };
+  let data: PersistentAuthStore = {
+    users: { ...((seedAuthStore as any)?.users || {}) },
+    clients: { ...((seedAuthStore as any)?.clients || {}) },
+    companies: { ...((seedAuthStore as any)?.companies || {}) },
+    mappings: { ...((seedAuthStore as any)?.mappings || {}) },
+    directLinks: { ...((seedAuthStore as any)?.directLinks || {}) },
+  };
 
   try {
     const fsMod = getNodeFs();
@@ -77,17 +84,44 @@ export function loadPersistentStore(): PersistentAuthStore {
       const persistentPath = getPersistentFilePath();
       const tmpPath = getTmpFilePath();
 
-      if (fsMod.existsSync(tmpPath)) {
-        const raw = fsMod.readFileSync(tmpPath, 'utf8');
-        data = { ...data, ...JSON.parse(raw) };
-      } else if (fsMod.existsSync('/tmp/client_auth_store.json')) {
-        const raw = fsMod.readFileSync('/tmp/client_auth_store.json', 'utf8');
-        data = { ...data, ...JSON.parse(raw) };
+      if (fsMod.existsSync(persistentPath)) {
+        try {
+          const raw = fsMod.readFileSync(persistentPath, 'utf8');
+          const parsed = JSON.parse(raw);
+          data = {
+            users: { ...data.users, ...(parsed.users || {}) },
+            clients: { ...data.clients, ...(parsed.clients || {}) },
+            companies: { ...data.companies, ...(parsed.companies || {}) },
+            mappings: { ...data.mappings, ...(parsed.mappings || {}) },
+            directLinks: { ...data.directLinks, ...(parsed.directLinks || {}) },
+          };
+        } catch (e) {}
       }
 
-      if (fsMod.existsSync(persistentPath)) {
-        const raw = fsMod.readFileSync(persistentPath, 'utf8');
-        data = { ...data, ...JSON.parse(raw) };
+      if (fsMod.existsSync(tmpPath)) {
+        try {
+          const raw = fsMod.readFileSync(tmpPath, 'utf8');
+          const parsed = JSON.parse(raw);
+          data = {
+            users: { ...data.users, ...(parsed.users || {}) },
+            clients: { ...data.clients, ...(parsed.clients || {}) },
+            companies: { ...data.companies, ...(parsed.companies || {}) },
+            mappings: { ...data.mappings, ...(parsed.mappings || {}) },
+            directLinks: { ...data.directLinks, ...(parsed.directLinks || {}) },
+          };
+        } catch (e) {}
+      } else if (fsMod.existsSync('/tmp/client_auth_store.json')) {
+        try {
+          const raw = fsMod.readFileSync('/tmp/client_auth_store.json', 'utf8');
+          const parsed = JSON.parse(raw);
+          data = {
+            users: { ...data.users, ...(parsed.users || {}) },
+            clients: { ...data.clients, ...(parsed.clients || {}) },
+            companies: { ...data.companies, ...(parsed.companies || {}) },
+            mappings: { ...data.mappings, ...(parsed.mappings || {}) },
+            directLinks: { ...data.directLinks, ...(parsed.directLinks || {}) },
+          };
+        } catch (e) {}
       }
     }
   } catch (err) {

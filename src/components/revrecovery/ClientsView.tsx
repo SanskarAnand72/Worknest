@@ -450,6 +450,7 @@ export const ClientsView: React.FC = () => {
           clientId: activeClient.id,
           password: portalPassword,
           confirmPassword: portalConfirmPassword,
+          previousPassword: lastCreatedCredentials?.clientId === activeClient.id ? lastCreatedCredentials.password : undefined,
           name: activeCompany?.name || 'Client Representative',
           client: activeClient,
           company: activeCompany,

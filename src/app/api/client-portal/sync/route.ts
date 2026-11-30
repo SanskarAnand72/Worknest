@@ -145,16 +145,33 @@ export async function GET(req: NextRequest) {
     if (!client) {
       const { loadPersistentStore } = await import('@/lib/firestoreCloudSync');
       const store = loadPersistentStore();
-      client = store.clients[clientId] || null;
+      client =
+        store.clients[clientId] ||
+        Object.values(store.clients || {}).find(
+          (c: any) => c.id?.toLowerCase() === clientId.toLowerCase()
+        ) ||
+        null;
       if (client && client.companyId) {
-        company = company || store.companies[client.companyId] || null;
+        company =
+          company ||
+          store.companies[client.companyId] ||
+          Object.values(store.companies || {}).find(
+            (comp: any) => comp.id?.toLowerCase() === client?.companyId?.toLowerCase()
+          ) ||
+          null;
       }
     }
 
     if (client && !company && client.companyId) {
       const { loadPersistentStore } = await import('@/lib/firestoreCloudSync');
       const store = loadPersistentStore();
-      company = store.companies[client.companyId] || reg.companies.get(client.companyId) || null;
+      company =
+        store.companies[client.companyId] ||
+        reg.companies.get(client.companyId) ||
+        Object.values(store.companies || {}).find(
+          (comp: any) => comp.id?.toLowerCase() === client?.companyId?.toLowerCase()
+        ) ||
+        null;
     }
 
     if (!client) {

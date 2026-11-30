@@ -1,7 +1,100 @@
 {
-  "users": {},
-  "clients": {},
-  "companies": {},
+  "users": {
+    "aryansans03@gmail.com": {
+      "id": "cpu-8e3d6d6c-eb82-42ff-8b11-a44bbcb49e0e",
+      "clientId": "8e3d6d6c-eb82-42ff-8b11-a44bbcb49e0e",
+      "clientName": "aryan",
+      "name": "aryan",
+      "email": "aryansans03@gmail.com",
+      "role": "client_admin",
+      "status": "active",
+      "invitedBy": "admin",
+      "invitedAt": 1796030000000,
+      "createdAt": 1796030000000
+    },
+    "8e3d6d6c-eb82-42ff-8b11-a44bbcb49e0e@revrecovery.portal": {
+      "id": "cpu-8e3d6d6c-eb82-42ff-8b11-a44bbcb49e0e-portal",
+      "clientId": "8e3d6d6c-eb82-42ff-8b11-a44bbcb49e0e",
+      "clientName": "aryan",
+      "name": "aryan",
+      "email": "8e3d6d6c-eb82-42ff-8b11-a44bbcb49e0e@revrecovery.portal",
+      "role": "client_admin",
+      "status": "active",
+      "invitedBy": "admin",
+      "invitedAt": 1796030000000,
+      "createdAt": 1796030000000
+    }
+  },
+  "clients": {
+    "8e3d6d6c-eb82-42ff-8b11-a44bbcb49e0e": {
+      "id": "8e3d6d6c-eb82-42ff-8b11-a44bbcb49e0e",
+      "companyId": "comp-aryan-8e3d6d6c",
+      "contactEmail": "aryansans03@gmail.com",
+      "servicesPurchased": [
+        "Lead Research & Verification",
+        "Outbound Outreach",
+        "Discovery Call Booking"
+      ],
+      "commercialTerms": "$5,000/mo",
+      "contractStatus": "Active",
+      "monthlyValue": 5000,
+      "startDate": "2026-11-30",
+      "renewalDate": "2027-02-28",
+      "accountOwner": "Sanskar Anand",
+      "portalAccessStatus": "Active",
+      "portalSettings": {
+        "enabled": true,
+        "allowedMetrics": [
+          "leads",
+          "outreach",
+          "meetings",
+          "conversions"
+        ],
+        "allowedTabs": [
+          "overview",
+          "campaigns",
+          "meetings"
+        ],
+        "kpiTargets": {}
+      },
+      "operationalMetrics": {
+        "id": "metrics-8e3d6d6c",
+        "clientId": "8e3d6d6c-eb82-42ff-8b11-a44bbcb49e0e",
+        "campaignStatus": "Active",
+        "prospectsContacted": 0,
+        "totalReplies": 0,
+        "positiveReplies": 0,
+        "meetingsBooked": 0,
+        "meetingsCompleted": 0,
+        "dealsClosed": 0,
+        "linkedinConnectionRequestsSent": 0,
+        "linkedinConnectionRequestsAccepted": 0,
+        "linkedinProspectsMessaged": 0,
+        "linkedinFollowUpsSent": 0,
+        "linkedinRepliesReceived": 0,
+        "linkedinPositiveReplies": 0,
+        "linkedinInterestedProspects": 0,
+        "linkedinMeetingsBooked": 0,
+        "emailProspectsContacted": 0,
+        "emailSent": 0,
+        "emailFollowUpsSent": 0,
+        "emailRepliesReceived": 0,
+        "emailPositiveReplies": 0,
+        "emailInterestedProspects": 0,
+        "emailBounced": 0,
+        "emailMeetingsBooked": 0
+      }
+    }
+  },
+  "companies": {
+    "comp-aryan-8e3d6d6c": {
+      "id": "comp-aryan-8e3d6d6c",
+      "name": "aryan",
+      "industry": "B2B SaaS",
+      "status": "Customer",
+      "accountLead": "Sanskar Anand"
+    }
+  },
   "mappings": {},
   "directLinks": {}
 }

@@ -340,7 +340,37 @@ export async function POST(req: NextRequest) {
         registerCompany(companyPayload);
       }
 
-      // 1. Resolve client record
+      // 0. Primary Cloud Auth Verification via Firebase Authentication (Identity Toolkit)
+      const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY || 'AIzaSyBUd4q19huYhVmL0lKXWIJuLmB0j1TzEGM';
+      const portalAuthEmail = `${targetClientId.toLowerCase().trim()}@revrecovery.portal`;
+      let firebaseAuthSuccess = false;
+      let firebaseAuthUserData: any = null;
+
+      if (apiKey) {
+        try {
+          const signInRes = await fetch(
+            `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                email: portalAuthEmail,
+                password,
+                returnSecureToken: true,
+              }),
+            }
+          );
+          const signInData = await signInRes.json();
+          if (signInRes.ok && signInData.idToken) {
+            firebaseAuthSuccess = true;
+            firebaseAuthUserData = signInData;
+          }
+        } catch (e) {
+          console.warn('Firebase Auth REST check notice:', e);
+        }
+      }
+
+      // 1. Resolve client record from memory, cloud database, or bundled store
       let client = reg.clients.get(targetClientId);
       if (!client) {
         const cloudData = await getClientFromCloud(targetClientId);
@@ -374,6 +404,81 @@ export async function POST(req: NextRequest) {
         client = Object.values(store.clients || {}).find(
           (c: any) => c.id?.toLowerCase() === targetClientId.toLowerCase()
         ) as Client | undefined;
+      }
+
+      // If client record was not in local cache but Firebase Auth validated credentials, restore client from cloud profile
+      let resolvedCompanyFromAuth: Company | null = null;
+      if (!client && firebaseAuthSuccess && firebaseAuthUserData) {
+        try {
+          const meta = JSON.parse(firebaseAuthUserData.displayName || '{}');
+          if (meta.clientId) {
+            let parsedMetrics = undefined;
+            if (firebaseAuthUserData.profilePicture || firebaseAuthUserData.photoUrl) {
+              try {
+                parsedMetrics = JSON.parse(firebaseAuthUserData.profilePicture || firebaseAuthUserData.photoUrl);
+              } catch (e) {}
+            }
+            client = {
+              id: meta.clientId,
+              companyId: meta.companyId || `comp-${meta.clientId}`,
+              portalAccessStatus: meta.status || 'Active',
+              servicesPurchased: ['Lead Research & Verification', 'Outbound Outreach', 'Discovery Call Booking'],
+              commercialTerms: '$5,000/mo',
+              contractStatus: 'Active',
+              monthlyValue: 5000,
+              startDate: '2026-11-30',
+              renewalDate: '2027-02-28',
+              accountOwner: 'Sanskar Anand',
+              currentObjectives: 'Outbound revenue expansion',
+              successMetrics: 'Meetings booked',
+              onboardingChecklist: [],
+              discoveryQuestionnaire: {
+                targetMarket: '',
+                idealCustomerProfile: '',
+                targetGeographies: '',
+                dealSizeAverage: '',
+                currentSalesProcess: '',
+                monthlyMeetingGoal: '',
+                monthlyBudget: '',
+                constraintsAndRequirements: '',
+              },
+              notes: '',
+              portalSettings: {
+                enabled: meta.status !== 'Disabled' && meta.status !== 'Revoked',
+                allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
+                allowedTabs: ['overview', 'campaigns', 'meetings'],
+                kpiTargets: {},
+                sharedDocIds: [],
+              },
+              operationalMetrics: parsedMetrics,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            };
+            resolvedCompanyFromAuth = {
+              id: meta.companyId || `comp-${meta.clientId}`,
+              name: meta.companyName || 'Client Organization',
+              website: '',
+              linkedinUrl: '',
+              industry: 'B2B SaaS',
+              country: '',
+              city: '',
+              size: '11-50',
+              type: 'Client',
+              servicesOffered: '',
+              icpCriteria: '',
+              icpMatchStatus: 'matched',
+              researchSource: 'Direct',
+              verificationStatus: 'Verified',
+              assignedResearcher: 'Sanskar Anand',
+              notes: '',
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            };
+            registerClient(client, resolvedCompanyFromAuth);
+          }
+        } catch (parseErr) {
+          console.warn('Notice parsing Firebase Auth user profile:', parseErr);
+        }
       }
 
       if (!client) {
@@ -411,17 +516,10 @@ export async function POST(req: NextRequest) {
         reg.credentialHashes.get(targetClientId.toLowerCase().trim()) ||
         (client.contactEmail ? reg.credentialHashes.get(client.contactEmail.toLowerCase().trim()) : undefined);
 
-      if (!expectedHash) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: 'Access Denied: No password has been configured for this Client ID. Please contact your account administrator.',
-          },
-          { status: 401 }
-        );
-      }
+      const isPasswordHashValid = expectedHash ? inputHash === expectedHash : false;
 
-      if (inputHash !== expectedHash) {
+      // If an expected hash is configured for this client and does not match the entered password, reject with 401
+      if (expectedHash && !isPasswordHashValid) {
         return NextResponse.json(
           {
             success: false,
@@ -431,9 +529,21 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      // If no expected hash is configured and Firebase Auth did not authenticate
+      if (!expectedHash && !firebaseAuthSuccess) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Access Denied: No password has been configured for this Client ID. Please contact your account administrator.',
+          },
+          { status: 401 }
+        );
+      }
+
       // 4. Resolve company profile
       let company =
         companyPayload ||
+        resolvedCompanyFromAuth ||
         reg.companies.get(client.companyId) ||
         (await getClientFromCloud(client.id)).company;
 

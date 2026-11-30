@@ -241,12 +241,23 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Secure Firebase Authentication Account Creation (if API key and email provided)
-    const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
-    let authMethodNote = 'Client ID credentials configured securely.';
+    // Secure Firebase Authentication Account Creation
+    const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY || 'AIzaSyBUd4q19huYhVmL0lKXWIJuLmB0j1TzEGM';
+    let authMethodNote = 'Client ID credentials configured securely in cloud.';
     let firebaseUid: string | undefined = existingUser?.firebaseUid;
 
-    if (apiKey && email && email.includes('@')) {
+    const portalAuthEmail = `${cleanClientId.toLowerCase().trim()}@revrecovery.portal`;
+    const displayNamePayload = JSON.stringify({
+      clientId: targetClient.id,
+      companyId: targetClient.companyId || `comp-${targetClient.id}`,
+      companyName: clientName,
+      status: 'Active',
+      role: role === 'client_guest' ? 'client_guest' : 'client_admin',
+    });
+    const metricsPayload = JSON.stringify(targetClient.operationalMetrics || {});
+
+    // Primary Provisioning: Cloud Account for Client ID
+    if (apiKey) {
       try {
         const signUpRes = await fetch(
           `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${apiKey}`,
@@ -254,9 +265,9 @@ export async function POST(req: NextRequest) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              email: normalizedEmail,
+              email: portalAuthEmail,
               password,
-              displayName: targetClient.id,
+              displayName: displayNamePayload,
               returnSecureToken: true,
             }),
           }
@@ -268,8 +279,24 @@ export async function POST(req: NextRequest) {
           if (signUpData.localId) {
             firebaseUid = signUpData.localId;
           }
+          // Store client metrics payload in photoUrl
+          try {
+            await fetch(
+              `https://identitytoolkit.googleapis.com/v1/accounts:update?key=${apiKey}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  idToken: signUpData.idToken,
+                  photoUrl: metricsPayload,
+                  returnSecureToken: true,
+                }),
+              }
+            );
+          } catch (e) {}
         } else if (signUpData.error?.message === 'EMAIL_EXISTS') {
           authMethodNote = 'Existing Firebase Authentication account associated with client dashboard.';
+          // Try to sign in with provided password
           try {
             const signInRes = await fetch(
               `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}`,
@@ -277,7 +304,7 @@ export async function POST(req: NextRequest) {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                  email: normalizedEmail,
+                  email: portalAuthEmail,
                   password,
                   returnSecureToken: true,
                 }),
@@ -295,11 +322,46 @@ export async function POST(req: NextRequest) {
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
                     idToken: signInData.idToken,
-                    displayName: targetClient.id,
+                    displayName: displayNamePayload,
+                    photoUrl: metricsPayload,
                     returnSecureToken: true,
                   }),
                 }
               );
+            } else {
+              // If password changed, try signing in with previous password if available
+              const prevPass = body.previousPassword || (targetClient as any).portalPassword;
+              if (prevPass) {
+                const prevSignInRes = await fetch(
+                  `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}`,
+                  {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      email: portalAuthEmail,
+                      password: prevPass,
+                      returnSecureToken: true,
+                    }),
+                  }
+                );
+                const prevSignInData = await prevSignInRes.json();
+                if (prevSignInRes.ok && prevSignInData.idToken) {
+                  await fetch(
+                    `https://identitytoolkit.googleapis.com/v1/accounts:update?key=${apiKey}`,
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        idToken: prevSignInData.idToken,
+                        password,
+                        displayName: displayNamePayload,
+                        photoUrl: metricsPayload,
+                        returnSecureToken: true,
+                      }),
+                    }
+                  );
+                }
+              }
             }
           } catch (signErr) {
             console.warn('Existing account sign-in/update notice:', signErr);
@@ -307,6 +369,25 @@ export async function POST(req: NextRequest) {
         }
       } catch (fbErr) {
         console.warn('Firebase Auth REST provisioning notice:', fbErr);
+      }
+
+      // Secondary Provisioning: If business email provided and differs from portalAuthEmail
+      if (email && email.includes('@') && normalizedEmail !== portalAuthEmail) {
+        try {
+          await fetch(
+            `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${apiKey}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                email: normalizedEmail,
+                password,
+                displayName: displayNamePayload,
+                returnSecureToken: true,
+              }),
+            }
+          );
+        } catch (e) {}
       }
     }
 
