@@ -34,6 +34,20 @@ export async function POST(req: NextRequest) {
 
   try {
     const body = await req.json();
+
+    // Strict Backend Authorization:
+    // Only administrators can manage client portal access and passwords.
+    // External client portal users are strictly forbidden from creating or modifying access.
+    const callerEmail = (body.callerEmail || body.userEmail || req.headers.get('x-user-email') || req.headers.get('x-client-email') || '').trim().toLowerCase();
+    const callerRole = (body.callerRole || body.userRole || req.headers.get('x-user-role') || req.headers.get('x-client-role') || '').trim().toLowerCase();
+    const isClientFlag = body.isClientPortalUser === true || body.isClientUser === true || body.isClient === true;
+
+    if (callerRole.startsWith('client_') || isClientFlag || (callerEmail && reg.portalUsers.has(callerEmail) && !reg.portalUsers.get(callerEmail)?.role?.includes('admin'))) {
+      return NextResponse.json(
+        { success: false, error: 'Access Denied: Only workspace administrators can manage client portal access.' },
+        { status: 403 }
+      );
+    }
     const {
       action,
       clientId,

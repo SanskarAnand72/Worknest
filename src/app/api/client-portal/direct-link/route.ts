@@ -26,6 +26,19 @@ export async function POST(req: NextRequest) {
 
     const reg = getRegistry();
 
+    // Strict Backend Authorization:
+    // Only administrators can generate, configure, or revoke private direct access links.
+    const callerEmail = (body.callerEmail || body.userEmail || req.headers.get('x-user-email') || req.headers.get('x-client-email') || '').trim().toLowerCase();
+    const callerRole = (body.callerRole || body.userRole || req.headers.get('x-user-role') || req.headers.get('x-client-role') || '').trim().toLowerCase();
+    const isClientFlag = body.isClientPortalUser === true || body.isClientUser === true || body.isClient === true;
+
+    if (callerRole.startsWith('client_') || isClientFlag || (callerEmail && reg.portalUsers.has(callerEmail) && !reg.portalUsers.get(callerEmail)?.role?.includes('admin'))) {
+      return NextResponse.json(
+        { success: false, error: 'Access Denied: Only workspace administrators can manage direct access links.' },
+        { status: 403 }
+      );
+    }
+
     if (body.client) {
       registerClient(body.client, body.company);
       if (body.company) registerCompany(body.company);

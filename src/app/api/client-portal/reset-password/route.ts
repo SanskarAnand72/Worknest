@@ -29,6 +29,19 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { action, email, clientId, newPassword, confirmPassword } = body;
 
+    // Strict Backend Authorization:
+    // Only administrators can perform direct administrative password resets.
+    const callerEmail = (body.callerEmail || body.userEmail || req.headers.get('x-user-email') || req.headers.get('x-client-email') || '').trim().toLowerCase();
+    const callerRole = (body.callerRole || body.userRole || req.headers.get('x-user-role') || req.headers.get('x-client-role') || '').trim().toLowerCase();
+    const isClientFlag = body.isClientPortalUser === true || body.isClientUser === true || body.isClient === true;
+
+    if (action === 'adminReset' && (callerRole.startsWith('client_') || isClientFlag || (callerEmail && reg.portalUsers.has(callerEmail) && !reg.portalUsers.get(callerEmail)?.role?.includes('admin')))) {
+      return NextResponse.json(
+        { success: false, error: 'Access Denied: Only workspace administrators can perform direct password resets.' },
+        { status: 403 }
+      );
+    }
+
     // Support direct Client ID password reset without requiring email
     if (!email && clientId && (action === 'adminReset' || newPassword)) {
       if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 6) {

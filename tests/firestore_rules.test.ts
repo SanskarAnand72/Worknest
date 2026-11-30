@@ -7,6 +7,7 @@ interface AuthContext {
   uid: string;
   token?: {
     email?: string;
+    admin?: boolean;
   };
 }
 
@@ -57,17 +58,19 @@ class FirestoreRulesSimulator {
   // Helper 3: Workspace Owner
   isWorkspaceOwner(workspaceId: string, auth?: AuthContext): boolean {
     if (!this.isAuthenticated(auth)) return false;
+    if (auth?.token?.admin === true) return true;
     const ws = this.state.workspaces[workspaceId];
-    const isDocOwner = ws && (ws.ownerId === auth!.uid || (ws.ownerEmail && auth!.token?.email && ws.ownerEmail === auth!.token.email));
+    const isDocOwner = ws && ws.ownerId === auth!.uid;
     const member = this.getMember(workspaceId, auth);
     const isMemberOwner = member && ['owner', 'co-founder', 'co-owner'].includes(member.role);
     return !!(isDocOwner || isMemberOwner);
   }
 
   // Helper 4: Workspace Admin
+  // Authorized via Firebase Admin SDK / custom claims (admin: true), workspace ownership, or admin role
   isWorkspaceAdmin(workspaceId: string, auth?: AuthContext): boolean {
     if (!this.isAuthenticated(auth)) return false;
-    if (auth!.token?.email && ['system.admin@notion-f316c.internal', 'admin@revrecovery.internal'].includes(auth!.token.email)) return true;
+    if (auth?.token?.admin === true) return true;
     if (this.isWorkspaceOwner(workspaceId, auth)) return true;
     const member = this.getMember(workspaceId, auth);
     return !!(member && member.role === 'admin');
@@ -96,20 +99,36 @@ class FirestoreRulesSimulator {
     return true;
   }
 
-  // Helper 8: Individual Representative Revocation Check
-  isClientUserNotRevoked(workspaceId: string, auth?: AuthContext): boolean {
+  // Helper 8: Mandatory Active Invitation Verification
+  // Missing, deleted, or revoked invitations strictly DENY client access.
+  hasValidActiveInvitation(workspaceId: string, auth?: AuthContext): boolean {
     const member = this.getMember(workspaceId, auth);
     if (!member) return false;
 
+    // Option A: Member links to an existing active invitation document by invitationId
     if (member.invitationId) {
       const invite = this.state.clientPortalUsers[workspaceId]?.[member.invitationId];
-      if (invite && invite.status === 'revoked') return false;
+      if (
+        invite &&
+        ['invited', 'active'].includes(invite.status) &&
+        invite.clientId === member.clientId
+      ) {
+        return true;
+      }
     }
 
+    // Option B: Invitation document exists directly keyed by member auth UID and is active
     const directInvite = this.state.clientPortalUsers[workspaceId]?.[auth!.uid];
-    if (directInvite && directInvite.status === 'revoked') return false;
+    if (
+      directInvite &&
+      ['invited', 'active'].includes(directInvite.status) &&
+      directInvite.clientId === member.clientId
+    ) {
+      return true;
+    }
 
-    return true;
+    // Missing or deleted invitations deny client access
+    return false;
   }
 
   // Helper 9: Client Organization Authorization Guard
@@ -118,7 +137,7 @@ class FirestoreRulesSimulator {
     if (!this.isClientUser(workspaceId, auth)) return false;
     const member = this.getMember(workspaceId, auth);
     if (member.clientId !== clientId) return false;
-    if (!this.isClientUserNotRevoked(workspaceId, auth)) return false;
+    if (!this.hasValidActiveInvitation(workspaceId, auth)) return false;
     if (!this.isClientPortalActive(workspaceId, clientId)) return false;
     return true;
   }
@@ -134,7 +153,7 @@ class FirestoreRulesSimulator {
       byInviteId.email === auth!.token.email &&
       byInviteId.clientId === memberData.clientId &&
       byInviteId.role === memberData.role &&
-      byInviteId.status !== 'revoked'
+      ['invited', 'active'].includes(byInviteId.status)
     ) {
       return true;
     }
@@ -145,7 +164,7 @@ class FirestoreRulesSimulator {
       byMemberId.email === auth!.token.email &&
       byMemberId.clientId === memberData.clientId &&
       byMemberId.role === memberData.role &&
-      byMemberId.status !== 'revoked'
+      ['invited', 'active'].includes(byMemberId.status)
     ) {
       return true;
     }
@@ -213,7 +232,7 @@ class FirestoreRulesSimulator {
   }
 
   canReadClientAuthMapping(workspaceId: string, mappingId: string, auth?: AuthContext): boolean {
-    if (this.isWorkspaceAdmin(workspaceId, auth) || this.isInternalTeamMember(workspaceId, auth)) return true;
+    if (this.isWorkspaceAdmin(workspaceId, auth)) return true;
     return this.isAuthenticated(auth) && auth!.uid === mappingId;
   }
 
@@ -222,7 +241,7 @@ class FirestoreRulesSimulator {
   }
 
   canReadPortalUser(workspaceId: string, data: any, auth?: AuthContext): boolean {
-    if (this.isWorkspaceAdmin(workspaceId, auth) || this.isInternalTeamMember(workspaceId, auth)) return true;
+    if (this.isWorkspaceAdmin(workspaceId, auth)) return true;
     return this.isAuthenticated(auth) && auth!.token?.email != null && data?.email === auth!.token.email;
   }
 
@@ -231,7 +250,7 @@ class FirestoreRulesSimulator {
   }
 
   canReadClientDirectLink(workspaceId: string, data: any, auth?: AuthContext): boolean {
-    if (this.isWorkspaceAdmin(workspaceId, auth) || this.isInternalTeamMember(workspaceId, auth)) return true;
+    if (this.isWorkspaceAdmin(workspaceId, auth)) return true;
     return this.isAuthenticated(auth) && data?.clientId != null && this.isAuthorizedClient(workspaceId, data.clientId, auth);
   }
 
@@ -241,6 +260,24 @@ class FirestoreRulesSimulator {
 
   canWriteClientPortalUser(workspaceId: string, auth?: AuthContext): boolean {
     return this.isWorkspaceAdmin(workspaceId, auth);
+  }
+
+  canAccessViaCatchAllWildcard(workspaceId: string, collectionName: string, auth?: AuthContext): boolean {
+    const sensitiveCollections = [
+      'clientAuthMappings',
+      'portalUsers',
+      'clientPortalUsers',
+      'clientDirectLinks',
+      'members',
+      'clients',
+      'emailOutreachRecords',
+      'leads',
+      'activities',
+      'meetings',
+      'projects',
+    ];
+    if (sensitiveCollections.includes(collectionName)) return false;
+    return this.isInternalTeamMember(workspaceId, auth);
   }
 }
 
@@ -264,14 +301,12 @@ describe('Firestore Security Rules Policy Verification Suite', () => {
     expect(sim.canAccessInternalCollection(wsId, 'companies', ownerAuth)).toBe(true);
     expect(sim.canWriteClient(wsId, ownerAuth)).toBe(true);
 
-    // Scenario B: Workspace owner identified by ownerEmail
-    const simEmailOwner = new FirestoreRulesSimulator({
-      workspaces: {
-        [wsId]: { id: wsId, name: 'Main Agency', ownerEmail: 'sanskar@revrecovery.io' },
-      },
-    });
-    expect(simEmailOwner.isWorkspaceOwner(wsId, ownerAuth)).toBe(true);
-    expect(simEmailOwner.isInternalTeamMember(wsId, ownerAuth)).toBe(true);
+    // Scenario B: Workspace admin identified by token claim admin: true
+    const adminClaimAuth = { uid: 'service-admin-1', token: { admin: true } };
+    expect(sim.isWorkspaceAdmin(wsId, adminClaimAuth)).toBe(true);
+    expect(sim.isWorkspaceOwner(wsId, adminClaimAuth)).toBe(true);
+    expect(sim.canAccessInternalCollection(wsId, 'companies', adminClaimAuth)).toBe(true);
+    expect(sim.canWriteClient(wsId, adminClaimAuth)).toBe(true);
 
     // Scenario C: Workspace owner identified by member record role
     const simMemberOwner = new FirestoreRulesSimulator({
@@ -295,6 +330,12 @@ describe('Firestore Security Rules Policy Verification Suite', () => {
         [wsId]: {
           'user-alpha': { id: 'user-alpha', role: 'client_admin', clientId: 'client-alpha' },
           'user-beta': { id: 'user-beta', role: 'client_admin', clientId: 'client-beta' },
+        },
+      },
+      clientPortalUsers: {
+        [wsId]: {
+          'user-alpha': { id: 'user-alpha', clientId: 'client-alpha', status: 'active', email: 'alice@alpha.com' },
+          'user-beta': { id: 'user-beta', clientId: 'client-beta', status: 'active', email: 'bob@beta.com' },
         },
       },
       leads: {
@@ -509,6 +550,12 @@ describe('Firestore Security Rules Policy Verification Suite', () => {
           'client-bob': { id: 'client-bob', role: 'client_admin', clientId: 'client-beta' },
         },
       },
+      clientPortalUsers: {
+        [wsId]: {
+          'client-alice': { id: 'client-alice', clientId: 'client-alpha', status: 'active', email: 'alice@alpha.com' },
+          'client-bob': { id: 'client-bob', clientId: 'client-beta', status: 'active', email: 'bob@beta.com' },
+        },
+      },
     });
 
     const adminAuth = { uid: 'admin-user', token: { email: 'admin@agency.com' } };
@@ -543,6 +590,12 @@ describe('Firestore Security Rules Policy Verification Suite', () => {
           'admin-user': { id: 'admin-user', role: 'admin' },
           'client-alice': { id: 'client-alice', role: 'client_admin', clientId: 'client-alpha' },
           'client-bob': { id: 'client-bob', role: 'client_admin', clientId: 'client-beta' },
+        },
+      },
+      clientPortalUsers: {
+        [wsId]: {
+          'client-alice': { id: 'client-alice', clientId: 'client-alpha', status: 'active', email: 'alice@alpha.com' },
+          'client-bob': { id: 'client-bob', clientId: 'client-beta', status: 'active', email: 'bob@beta.com' },
         },
       },
     });
@@ -587,6 +640,12 @@ describe('Firestore Security Rules Policy Verification Suite', () => {
           'admin-user': { id: 'admin-user', role: 'admin' },
           'client-alice': { id: 'client-alice', role: 'client_admin', clientId: 'client-alpha' },
           'client-bob': { id: 'client-bob', role: 'client_admin', clientId: 'client-beta' },
+        },
+      },
+      clientPortalUsers: {
+        [wsId]: {
+          'client-alice': { id: 'client-alice', clientId: 'client-alpha', status: 'active', email: 'alice@alpha.com' },
+          'client-bob': { id: 'client-bob', clientId: 'client-beta', status: 'active', email: 'bob@beta.com' },
         },
       },
     });
@@ -635,5 +694,96 @@ describe('Firestore Security Rules Policy Verification Suite', () => {
     expect(sim.canWriteClientPortalUser(wsId, adminAuth)).toBe(true);
     expect(sim.canWriteClientPortalUser(wsId, aliceAuth)).toBe(false);
     expect(sim.canWriteClientPortalUser(wsId, unauth)).toBe(false);
+  });
+
+  it('11. Missing or deleted invitations strictly deny client access', () => {
+    const sim = new FirestoreRulesSimulator({
+      clients: {
+        [wsId]: {
+          'client-gamma': { id: 'client-gamma', name: 'Gamma Corp', portalAccessStatus: 'Active' },
+        },
+      },
+      members: {
+        [wsId]: {
+          // Member 1: Has invitationId, but invitation document is DELETED / MISSING
+          'user-deleted-invite': {
+            id: 'user-deleted-invite',
+            role: 'client_admin',
+            clientId: 'client-gamma',
+            invitationId: 'invite-missing-123',
+          },
+          // Member 2: Has no invitationId and no direct invitation document
+          'user-no-invite': {
+            id: 'user-no-invite',
+            role: 'client_admin',
+            clientId: 'client-gamma',
+          },
+          // Member 3: Has valid, existing active invitation
+          'user-active-invite': {
+            id: 'user-active-invite',
+            role: 'client_admin',
+            clientId: 'client-gamma',
+            invitationId: 'invite-valid-456',
+          },
+        },
+      },
+      clientPortalUsers: {
+        [wsId]: {
+          'invite-valid-456': {
+            id: 'invite-valid-456',
+            clientId: 'client-gamma',
+            status: 'active',
+            email: 'valid@gamma.com',
+          },
+        },
+      },
+    });
+
+    const deletedInviteAuth = { uid: 'user-deleted-invite', token: { email: 'deleted@gamma.com' } };
+    const noInviteAuth = { uid: 'user-no-invite', token: { email: 'noinvite@gamma.com' } };
+    const validInviteAuth = { uid: 'user-active-invite', token: { email: 'valid@gamma.com' } };
+
+    // Case A: Missing or deleted invitation -> Access strictly DENIED
+    expect(sim.canReadClient(wsId, 'client-gamma', deletedInviteAuth)).toBe(false);
+
+    // Case B: No invitation record at all -> Access strictly DENIED
+    expect(sim.canReadClient(wsId, 'client-gamma', noInviteAuth)).toBe(false);
+
+    // Case C: Valid active invitation exists -> Access ALLOWED
+    expect(sim.canReadClient(wsId, 'client-gamma', validInviteAuth)).toBe(true);
+
+    // Case D: Admin deletes the active invitation document -> Access immediately becomes DENIED
+    delete sim.state.clientPortalUsers[wsId]['invite-valid-456'];
+    expect(sim.canReadClient(wsId, 'client-gamma', validInviteAuth)).toBe(false);
+  });
+
+  it('12. Overlapping wildcard catch-all cannot bypass restricted authentication collection permissions', () => {
+    const sim = new FirestoreRulesSimulator({
+      members: {
+        [wsId]: {
+          'team-member': { id: 'team-member', role: 'member' }, // regular non-admin team member
+        },
+      },
+    });
+
+    const teamAuth = { uid: 'team-member', token: { email: 'dev@agency.com' } };
+
+    // Standard internal collection via wildcard -> ALLOWED for internal team members
+    expect(sim.canAccessViaCatchAllWildcard(wsId, 'auditLogs', teamAuth)).toBe(true);
+    expect(sim.canAccessViaCatchAllWildcard(wsId, 'customTables', teamAuth)).toBe(true);
+
+    // Sensitive authentication collections -> STRICTLY BLOCKED from wildcard bypass
+    const sensitiveCollections = [
+      'clientAuthMappings',
+      'portalUsers',
+      'clientPortalUsers',
+      'clientDirectLinks',
+      'members',
+      'clients',
+    ];
+
+    sensitiveCollections.forEach((col) => {
+      expect(sim.canAccessViaCatchAllWildcard(wsId, col, teamAuth)).toBe(false);
+    });
   });
 });

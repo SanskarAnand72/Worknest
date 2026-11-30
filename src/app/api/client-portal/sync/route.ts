@@ -53,7 +53,8 @@ export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const clientId = searchParams.get('clientId');
-    const email = searchParams.get('email') || searchParams.get('userEmail');
+    const email = searchParams.get('email') || searchParams.get('userEmail') || req.headers.get('x-user-email') || req.headers.get('x-client-email');
+    const headerClientId = req.headers.get('x-client-id') || req.headers.get('x-authorized-client-id');
     const directToken = searchParams.get('token') || searchParams.get('directToken');
     const directTokenHash = searchParams.get('tokenHash');
     const sinceParam = searchParams.get('since');
@@ -64,6 +65,13 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(
         { success: false, error: 'clientId parameter is required.' },
         { status: 400 }
+      );
+    }
+
+    if (headerClientId && headerClientId.trim().toLowerCase() !== clientId.trim().toLowerCase()) {
+      return NextResponse.json(
+        { success: false, error: 'Access Denied: Header authorization does not match requested client organization.' },
+        { status: 403 }
       );
     }
 

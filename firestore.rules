@@ -23,27 +23,26 @@ service cloud.firestore {
 
     // ========================================================
     // 3. WORKSPACE OWNER & FOUNDERS
-    // Verified by workspace document ownerId/ownerEmail OR member record role
+    // Verified by workspace document ownerId OR member record role OR admin custom claim
     // ========================================================
     function isWorkspaceOwner(workspaceId) {
       return isAuthenticated() && (
+        request.auth.token.admin == true ||
         (exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
-         (get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid ||
-          ('ownerEmail' in get(/databases/$(database)/documents/workspaces/$(workspaceId)).data &&
-           request.auth.token.email != null &&
-           get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerEmail == request.auth.token.email))) ||
+         get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid) ||
         (isRegisteredMember(workspaceId) && getMember(workspaceId).role in ['owner', 'co-founder', 'co-owner'])
       );
     }
 
     // ========================================================
     // 4. WORKSPACE ADMINISTRATORS
+    // Authorized via Firebase Admin SDK / custom claims, workspace ownership, or admin member role
     // ========================================================
     function isWorkspaceAdmin(workspaceId) {
       return isAuthenticated() && (
+        request.auth.token.admin == true ||
         isWorkspaceOwner(workspaceId) ||
-        (isRegisteredMember(workspaceId) && getMember(workspaceId).role in ['admin']) ||
-        (request.auth.token.email in ['system.admin@notion-f316c.internal', 'admin@revrecovery.internal'])
+        (isRegisteredMember(workspaceId) && getMember(workspaceId).role in ['admin'])
       );
     }
 
@@ -77,38 +76,44 @@ service cloud.firestore {
     }
 
     // ========================================================
-    // 8. INDIVIDUAL REPRESENTATIVE REVOCATION CHECK
-    // Prevents revoked representatives from retaining access
+    // 8. MANDATORY ACTIVE INVITATION VERIFICATION
+    // Guarantees that client access is strictly tied to an existing, valid, non-revoked invitation.
+    // Missing, deleted, or revoked invitations strictly DENY client access.
     // ========================================================
-    function isClientUserNotRevoked(workspaceId) {
+    function hasValidActiveInvitation(workspaceId) {
+      let member = getMember(workspaceId);
       return (
-        !('invitationId' in getMember(workspaceId)) ||
-        (exists(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(getMember(workspaceId).invitationId)) &&
-         get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(getMember(workspaceId).invitationId)).data.status != 'revoked')
-      ) && (
-        !exists(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(request.auth.uid)) ||
-        get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(request.auth.uid)).data.status != 'revoked'
+        // Case 1: Member links to an existing active invitation document by invitationId
+        ('invitationId' in member &&
+         member.invitationId != null &&
+         exists(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(member.invitationId)) &&
+         get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(member.invitationId)).data.status in ['invited', 'active'] &&
+         get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(member.invitationId)).data.clientId == member.clientId) ||
+        // Case 2: Invitation document exists directly keyed by member auth UID and is active
+        (exists(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(request.auth.uid)).data.status in ['invited', 'active'] &&
+         get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(request.auth.uid)).data.clientId == member.clientId)
       );
     }
 
     // ========================================================
     // 9. CLIENT ORGANIZATION AUTHORIZATION GUARD
     // Requires that the client user's registered clientId strictly matches the target clientId,
-    // their representative invitation is not revoked, and the client organization portal access is active.
+    // their representative invitation is active (never missing/deleted/revoked), and portal is active.
     // ========================================================
     function isAuthorizedClient(workspaceId, clientId) {
       return isAuthenticated() &&
         clientId != null &&
         isClientUser(workspaceId) &&
         getMember(workspaceId).clientId == clientId &&
-        isClientUserNotRevoked(workspaceId) &&
+        hasValidActiveInvitation(workspaceId) &&
         isClientPortalActive(workspaceId, clientId);
     }
 
     // ========================================================
     // 10. GENUINE INVITATION VALIDATION GUARD
     // Strictly verifies that a genuine admin-created invitation exists matching the user's email,
-    // clientId, and role. Prevents self-assigning arbitrary roles or client organizations.
+    // clientId, and role. Missing or deleted invitations strictly prevent member creation.
     // ========================================================
     function isValidClientInvitation(workspaceId, memberId, memberData) {
       return isAuthenticated() &&
@@ -117,17 +122,18 @@ service cloud.firestore {
         (
           // Option A: Explicit invitationId provided in member document
           ('invitationId' in memberData &&
+           memberData.invitationId != null &&
            exists(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberData.invitationId)) &&
            get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberData.invitationId)).data.email == request.auth.token.email &&
            get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberData.invitationId)).data.clientId == memberData.clientId &&
            get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberData.invitationId)).data.role == memberData.role &&
-           get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberData.invitationId)).data.status != 'revoked') ||
+           get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberData.invitationId)).data.status in ['invited', 'active']) ||
           // Option B: Invitation document keyed directly by member UID
           (exists(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberId)) &&
            get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberId)).data.email == request.auth.token.email &&
            get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberId)).data.clientId == memberData.clientId &&
            get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberId)).data.role == memberData.role &&
-           get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberId)).data.status != 'revoked')
+           get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(memberId)).data.status in ['invited', 'active'])
         );
     }
 
@@ -157,10 +163,7 @@ service cloud.firestore {
           request.auth.uid == memberId &&
           (
             !exists(/databases/$(database)/documents/workspaces/$(workspaceId)) ||
-            get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid ||
-            ('ownerEmail' in get(/databases/$(database)/documents/workspaces/$(workspaceId)).data &&
-             request.auth.token.email != null &&
-             get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerEmail == request.auth.token.email)
+            get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid
           ) &&
           request.resource.data.role in ['owner', 'co-founder', 'admin']
         ) || (
@@ -183,7 +186,7 @@ service cloud.firestore {
 
       // Client Portal Invited Users (Strictly managed by Workspace Admins)
       match /clientPortalUsers/{portalUserId} {
-        allow read: if isInternalTeamMember(workspaceId) || 
+        allow read: if isWorkspaceAdmin(workspaceId) || 
           (isAuthenticated() && request.auth.token.email != null && 'email' in resource.data && resource.data.email == request.auth.token.email) ||
           ('clientId' in resource.data && isAuthorizedClient(workspaceId, resource.data.clientId));
         allow create, update, delete: if isWorkspaceAdmin(workspaceId);
@@ -191,21 +194,21 @@ service cloud.firestore {
 
       // Client Authentication Mappings (Strictly managed by Workspace Admins)
       match /clientAuthMappings/{mappingId} {
-        allow read: if isWorkspaceAdmin(workspaceId) || isInternalTeamMember(workspaceId) || 
+        allow read: if isWorkspaceAdmin(workspaceId) || 
           (isAuthenticated() && request.auth.uid == mappingId);
         allow create, update, delete: if isWorkspaceAdmin(workspaceId);
       }
 
       // Portal Users (Strictly managed by Workspace Admins)
       match /portalUsers/{portalUserId} {
-        allow read: if isWorkspaceAdmin(workspaceId) || isInternalTeamMember(workspaceId) || 
+        allow read: if isWorkspaceAdmin(workspaceId) || 
           (isAuthenticated() && request.auth.token.email != null && 'email' in resource.data && resource.data.email == request.auth.token.email);
         allow create, update, delete: if isWorkspaceAdmin(workspaceId);
       }
 
       // Client Direct Access Links (Strictly managed by Workspace Admins)
       match /clientDirectLinks/{linkHash} {
-        allow read: if isWorkspaceAdmin(workspaceId) || isInternalTeamMember(workspaceId) ||
+        allow read: if isWorkspaceAdmin(workspaceId) ||
           (isAuthenticated() && 'clientId' in resource.data && isAuthorizedClient(workspaceId, resource.data.clientId));
         allow create, update, delete: if isWorkspaceAdmin(workspaceId);
       }
@@ -286,6 +289,24 @@ service cloud.firestore {
       }
       match /kpiTargets/{targetId} {
         allow read, write: if isInternalTeamMember(workspaceId);
+      }
+
+      // Catch-all safety guard: Any unlisted internal collection requires internal team membership,
+      // and explicitly denies access to all sensitive authentication collections so wildcard rules cannot bypass permissions.
+      match /{internalCollection}/{docId} {
+        allow read, write: if !(internalCollection in [
+          'clientAuthMappings',
+          'portalUsers',
+          'clientPortalUsers',
+          'clientDirectLinks',
+          'members',
+          'clients',
+          'emailOutreachRecords',
+          'leads',
+          'activities',
+          'meetings',
+          'projects'
+        ]) && isInternalTeamMember(workspaceId);
       }
     }
   }
