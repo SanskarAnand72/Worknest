@@ -164,6 +164,20 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    if (
+      client.portalAccessStatus === 'Disabled' ||
+      client.portalAccessStatus === 'Revoked' ||
+      (client.portalSettings && !client.portalSettings.enabled)
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Access Revoked: Portal access has been revoked or disabled by your account administrator.',
+        },
+        { status: 403 }
+      );
+    }
+
     // 3. Strictly sanitize operational metrics: omit internalNotes
     let sanitizedMetrics = undefined;
     if (client.operationalMetrics) {
@@ -439,7 +453,7 @@ export async function POST(req: NextRequest) {
     let targetClient: Client | null = clientPayload || reg.clients.get(targetClientId) || null;
     let targetCompany: Company | null = companyPayload || (targetClient?.companyId ? reg.companies.get(targetClient.companyId) || null : null);
 
-    if ((action === 'saveOperationalMetrics' || action === 'updateMetrics') && metrics) {
+    if ((action === 'saveOperationalMetrics' || action === 'updateMetrics' || action === 'saveMetrics') && metrics) {
       if (!targetClient) {
         // Fetch existing from cloud
         const cloudData = await getClientFromCloud(targetClientId);

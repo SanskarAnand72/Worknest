@@ -13,6 +13,7 @@ import {
   savePortalUserToCloud,
   saveClientToCloud,
   getPortalUserFromCloud,
+  getClientFromCloud,
 } from '@/lib/firestoreCloudSync';
 
 /**
@@ -27,6 +28,55 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const { action, email, clientId, newPassword, confirmPassword } = body;
+
+    // Support direct Client ID password reset without requiring email
+    if (!email && clientId && (action === 'adminReset' || newPassword)) {
+      if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 6) {
+        return NextResponse.json(
+          { success: false, error: 'New password must be at least 6 characters long.' },
+          { status: 400 }
+        );
+      }
+      if (confirmPassword && typeof confirmPassword === 'string' && newPassword !== confirmPassword) {
+        return NextResponse.json(
+          { success: false, error: 'Password and Confirm Password do not match.' },
+          { status: 400 }
+        );
+      }
+
+      let targetClient = reg.clients.get(clientId);
+      if (!targetClient) {
+        const cRes = await getClientFromCloud(clientId);
+        if (cRes.client) targetClient = cRes.client;
+      }
+      if (!targetClient) {
+        return NextResponse.json(
+          { success: false, error: `Client account "${clientId}" could not be found.` },
+          { status: 404 }
+        );
+      }
+
+      const passwordHash = hashPortalPassword(newPassword);
+      targetClient.portalPasswordHash = passwordHash;
+      targetClient.portalAccessStatus = 'Active';
+      if (targetClient.portalSettings) {
+        targetClient.portalSettings.portalPasswordHash = passwordHash;
+        targetClient.portalSettings.enabled = true;
+      }
+      const company = reg.companies.get(targetClient.companyId);
+      registerClient(targetClient, company);
+      registerCredentialHash(targetClient.id, passwordHash);
+      if (targetClient.contactEmail) {
+        registerCredentialHash(targetClient.contactEmail, passwordHash);
+      }
+      await saveClientToCloud(targetClient, company);
+
+      return NextResponse.json({
+        success: true,
+        message: `Password for Client ID "${targetClient.id}" has been securely updated.`,
+        client: targetClient,
+      });
+    }
 
     if (!email || typeof email !== 'string' || !email.includes('@')) {
       return NextResponse.json(

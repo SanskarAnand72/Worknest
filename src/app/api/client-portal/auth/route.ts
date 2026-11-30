@@ -150,6 +150,8 @@ export async function POST(req: NextRequest) {
       email,
       password,
       clientId,
+      username,
+      id,
       client: clientPayload,
       company: companyPayload,
       portalPasswordHash: portalPasswordHashPayload,
@@ -307,6 +309,220 @@ export async function POST(req: NextRequest) {
         user: updatedUser,
         client,
         company: company || null,
+      });
+    }
+
+    // =========================================================================
+    // CLIENT ID & PASSWORD AUTHENTICATION
+    // (Used when client signs in with Client ID and Password without an email)
+    // =========================================================================
+    const hasEmailAddress = typeof email === 'string' && email.includes('@');
+    const targetClientId = (
+      clientId ||
+      username ||
+      id ||
+      (!hasEmailAddress && email ? email : undefined) ||
+      ''
+    ).trim();
+
+    if (targetClientId && !hasEmailAddress) {
+      if (!password || typeof password !== 'string' || password.length < 6) {
+        return NextResponse.json(
+          { success: false, error: 'Password must be at least 6 characters long.' },
+          { status: 400 }
+        );
+      }
+
+      if (clientPayload && clientPayload.id) {
+        registerClient(clientPayload, companyPayload);
+      }
+      if (companyPayload && companyPayload.id) {
+        registerCompany(companyPayload);
+      }
+
+      // 1. Resolve client record
+      let client = reg.clients.get(targetClientId);
+      if (!client) {
+        const cloudData = await getClientFromCloud(targetClientId);
+        if (cloudData.client) {
+          client = cloudData.client;
+          registerClient(cloudData.client, cloudData.company || undefined);
+        }
+      }
+
+      if (!client) {
+        const { loadPersistentStore } = await import('@/lib/firestoreCloudSync');
+        const store = loadPersistentStore();
+        if (store.clients[targetClientId]) {
+          client = store.clients[targetClientId];
+          const storeCompany = store.companies[client.companyId];
+          registerClient(client, storeCompany);
+        }
+      }
+
+      if (!client) {
+        // Case-insensitive lookup in registry
+        client = Array.from(reg.clients.values()).find(
+          (c) => c.id.toLowerCase() === targetClientId.toLowerCase()
+        );
+      }
+
+      if (!client) {
+        // Case-insensitive lookup in persistent store
+        const { loadPersistentStore } = await import('@/lib/firestoreCloudSync');
+        const store = loadPersistentStore();
+        client = Object.values(store.clients || {}).find(
+          (c: any) => c.id?.toLowerCase() === targetClientId.toLowerCase()
+        ) as Client | undefined;
+      }
+
+      if (!client) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Access Denied: Client ID "${targetClientId}" was not found. Please verify your Client ID or contact your account administrator.`,
+          },
+          { status: 404 }
+        );
+      }
+
+      // 2. Check client access status
+      if (
+        client.portalAccessStatus === 'Disabled' ||
+        client.portalAccessStatus === 'Revoked' ||
+        (client.portalSettings && !client.portalSettings.enabled)
+      ) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Access Revoked: Portal access for Client ID "${client.id}" has been revoked or disabled by your account administrator.`,
+          },
+          { status: 403 }
+        );
+      }
+
+      // 3. Verify password
+      const inputHash = hashPortalPassword(password);
+      const expectedHash =
+        portalPasswordHashPayload ||
+        client.portalPasswordHash ||
+        client.portalSettings?.portalPasswordHash ||
+        reg.credentialHashes.get(client.id.toLowerCase().trim()) ||
+        reg.credentialHashes.get(targetClientId.toLowerCase().trim()) ||
+        (client.contactEmail ? reg.credentialHashes.get(client.contactEmail.toLowerCase().trim()) : undefined);
+
+      if (!expectedHash) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Access Denied: No password has been configured for this Client ID. Please contact your account administrator.',
+          },
+          { status: 401 }
+        );
+      }
+
+      if (inputHash !== expectedHash) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Incorrect password for Client ID "${targetClientId}".`,
+          },
+          { status: 401 }
+        );
+      }
+
+      // 4. Resolve company profile
+      let company =
+        companyPayload ||
+        reg.companies.get(client.companyId) ||
+        (await getClientFromCloud(client.id)).company;
+
+      if (!company) {
+        const { loadPersistentStore } = await import('@/lib/firestoreCloudSync');
+        const store = loadPersistentStore();
+        company = store.companies[client.companyId] || null;
+      }
+
+      if (!company) {
+        company = Array.from(reg.companies.values()).find(
+          (comp) => comp.id.toLowerCase() === client!.companyId?.toLowerCase()
+        ) || null;
+      }
+
+      // 5. Construct / update portal session user
+      const clientEmail = client.contactEmail || `${client.id}@revrecovery.portal`;
+      let user: ClientPortalUser =
+        reg.portalUsers.get(clientEmail.toLowerCase()) ||
+        Array.from(reg.portalUsers.values()).find((u) => u.clientId === client!.id) || {
+          id: `cpu-${client.id}`,
+          clientId: client.id,
+          clientName: company?.name || 'Client',
+          name: company?.name || 'Client Representative',
+          email: clientEmail,
+          role: 'client_admin',
+          status: 'active',
+          invitedBy: 'admin',
+          invitedAt: client.createdAt || Date.now(),
+          lastLoginAt: Date.now(),
+          portalPasswordHash: expectedHash,
+          accessType: 'password',
+          createdAt: client.createdAt || Date.now(),
+        };
+
+      user = {
+        ...user,
+        clientId: client.id,
+        clientName: company?.name || user.clientName || 'Client',
+        status: 'active',
+        lastLoginAt: Date.now(),
+        accessType: 'password',
+      };
+
+      registerPortalUser(user);
+      savePortalUserToCloud(user).catch(() => {});
+      registerClient(client, company || undefined);
+
+      // 6. Sanitize operational metrics
+      let sanitizedMetrics = undefined;
+      if (client.operationalMetrics) {
+        sanitizedMetrics = {
+          ...client.operationalMetrics,
+          internalNotes: undefined,
+        };
+      }
+
+      return NextResponse.json({
+        success: true,
+        message: 'Authentication successful. Welcome to your Client Portal!',
+        clientId: client.id,
+        user: {
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          clientId: user.clientId,
+          clientName: user.clientName,
+          role: user.role,
+          status: user.status,
+          lastLoginAt: user.lastLoginAt,
+          accessType: 'password',
+        },
+        client: {
+          id: client.id,
+          companyId: client.companyId,
+          servicesPurchased: client.servicesPurchased,
+          contractStatus: client.contractStatus,
+          portalAccessStatus: client.portalAccessStatus,
+          portalSettings: client.portalSettings,
+          operationalMetrics: sanitizedMetrics,
+        },
+        company: company
+          ? {
+              id: company.id,
+              name: company.name,
+              website: company.website,
+              industry: company.industry,
+            }
+          : null,
       });
     }
 

@@ -21,12 +21,13 @@ import { getClientPortalLoginUrl } from '@/lib/domainConfig';
 /**
  * POST /api/client-portal/create-access
  * Handles:
- * 1. Create client access with email & password securely.
+ * 1. Admin sets or resets Client ID & Password.
  * 2. Revoke client access.
  * 3. Restore client access.
  *
- * Persists permanently to Firebase Authentication and Cloud Firestore.
+ * Persists permanently to Cloud Firestore and in-memory registry.
  * Never stores plaintext passwords in Firestore, local storage, or application logs.
+ * Does not require email addresses, email verification, or invitation acceptance.
  */
 export async function POST(req: NextRequest) {
   const reg = ensureRegistryInitialized();
@@ -45,24 +46,17 @@ export async function POST(req: NextRequest) {
       company: companyPayload,
     } = body;
 
-    // 1. Validation of target client
-    if (!clientId || typeof clientId !== 'string') {
+    // 1. Validation of target client ID
+    if (!clientId || typeof clientId !== 'string' || !clientId.trim()) {
       return NextResponse.json(
-        { success: false, error: 'Target client ID is required.' },
+        { success: false, error: 'Target Client ID is required.' },
         { status: 400 }
       );
     }
 
-    if (!email || typeof email !== 'string' || !email.includes('@')) {
-      return NextResponse.json(
-        { success: false, error: 'Please enter a valid client business email address.' },
-        { status: 400 }
-      );
-    }
+    const cleanClientId = clientId.trim();
 
-    const normalizedEmail = email.trim().toLowerCase();
-
-    // 2. Resolve Client & Company (from registry or cloud)
+    // 2. Resolve Client & Company (from registry, cloud, or payload)
     if (clientPayload && clientPayload.id) {
       registerClient(clientPayload, companyPayload);
     }
@@ -70,14 +64,14 @@ export async function POST(req: NextRequest) {
       registerCompany(companyPayload);
     }
 
-    let targetClient = reg.clients.get(clientId);
+    let targetClient = reg.clients.get(cleanClientId);
     if (!targetClient && clientPayload) {
       targetClient = clientPayload;
       reg.clients.set(clientPayload.id, clientPayload);
     }
 
     if (!targetClient) {
-      const cloudRes = await getClientFromCloud(clientId);
+      const cloudRes = await getClientFromCloud(cleanClientId);
       if (cloudRes.client) {
         targetClient = cloudRes.client;
         registerClient(cloudRes.client, cloudRes.company || undefined);
@@ -85,16 +79,26 @@ export async function POST(req: NextRequest) {
     }
 
     if (!targetClient) {
+      const store = loadPersistentStore();
+      if (store.clients[cleanClientId]) {
+        targetClient = store.clients[cleanClientId];
+        const storeCompany = store.companies[targetClient.companyId];
+        registerClient(targetClient, storeCompany);
+      }
+    }
+
+    if (!targetClient) {
+      // Case-insensitive lookup fallback
       targetClient = Array.from(reg.clients.values()).find(
         (c) =>
-          c.id.toLowerCase() === clientId.toLowerCase() ||
-          (c.contactEmail && c.contactEmail.toLowerCase().trim() === normalizedEmail)
+          c.id.toLowerCase() === cleanClientId.toLowerCase() ||
+          (email && c.contactEmail && c.contactEmail.toLowerCase().trim() === email.toLowerCase().trim())
       );
     }
 
     if (!targetClient) {
       return NextResponse.json(
-        { success: false, error: `Client account "${clientId}" could not be found.` },
+        { success: false, error: `Client account "${cleanClientId}" could not be found.` },
         { status: 404 }
       );
     }
@@ -107,15 +111,27 @@ export async function POST(req: NextRequest) {
         (c) => c.id.toLowerCase() === targetClient!.companyId?.toLowerCase()
       );
     }
+    if (!company) {
+      const store = loadPersistentStore();
+      company = store.companies[targetClient.companyId] || null;
+    }
 
     const clientName = company?.name || 'Client';
+
+    // Normalized email handling (optional)
+    const normalizedEmail =
+      email && typeof email === 'string' && email.includes('@')
+        ? email.trim().toLowerCase()
+        : targetClient.contactEmail?.trim().toLowerCase() || `${cleanClientId}@revrecovery.portal`;
 
     // =========================================================================
     // ACTION: REVOKE CLIENT ACCESS
     // =========================================================================
     if (action === 'revokeAccess') {
       let existingUser: ClientPortalUser | undefined =
-        reg.portalUsers.get(normalizedEmail) || (await getPortalUserFromCloud(normalizedEmail)) || undefined;
+        reg.portalUsers.get(normalizedEmail) ||
+        (await getPortalUserFromCloud(normalizedEmail)) ||
+        Array.from(reg.portalUsers.values()).find((u) => u.clientId === targetClient!.id);
 
       if (existingUser) {
         existingUser = {
@@ -127,12 +143,15 @@ export async function POST(req: NextRequest) {
       }
 
       targetClient.portalAccessStatus = 'Disabled';
+      if (targetClient.portalSettings) {
+        targetClient.portalSettings.enabled = false;
+      }
       registerClient(targetClient, company);
       await saveClientToCloud(targetClient, company);
 
       return NextResponse.json({
         success: true,
-        message: `Client portal access for ${normalizedEmail} has been disabled.`,
+        message: `Client portal access for "${cleanClientId}" has been revoked.`,
         user: existingUser,
         client: targetClient,
       });
@@ -143,7 +162,9 @@ export async function POST(req: NextRequest) {
     // =========================================================================
     if (action === 'restoreAccess') {
       let existingUser: ClientPortalUser | undefined =
-        reg.portalUsers.get(normalizedEmail) || (await getPortalUserFromCloud(normalizedEmail)) || undefined;
+        reg.portalUsers.get(normalizedEmail) ||
+        (await getPortalUserFromCloud(normalizedEmail)) ||
+        Array.from(reg.portalUsers.values()).find((u) => u.clientId === targetClient!.id);
 
       if (existingUser) {
         existingUser = {
@@ -155,19 +176,22 @@ export async function POST(req: NextRequest) {
       }
 
       targetClient.portalAccessStatus = 'Active';
+      if (targetClient.portalSettings) {
+        targetClient.portalSettings.enabled = true;
+      }
       registerClient(targetClient, company);
       await saveClientToCloud(targetClient, company);
 
       return NextResponse.json({
         success: true,
-        message: `Client portal access for ${normalizedEmail} has been restored.`,
+        message: `Client portal access for "${cleanClientId}" has been restored.`,
         user: existingUser,
         client: targetClient,
       });
     }
 
     // =========================================================================
-    // ACTION: CREATE / UPDATE CLIENT ACCESS
+    // ACTION: SET PASSWORD / CREATE ACCESS
     // =========================================================================
     if (!password || typeof password !== 'string' || password.length < 6) {
       return NextResponse.json(
@@ -183,7 +207,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 3. Multi-Tenant Conflict Check: Verify email is not linked to ANOTHER client organization
+    // Multi-Tenant Conflict Check if a real business email was provided
     let existingUser: ClientPortalUser | undefined =
       reg.portalUsers.get(normalizedEmail) || (await getPortalUserFromCloud(normalizedEmail)) || undefined;
     if (existingUser) {
@@ -196,7 +220,14 @@ export async function POST(req: NextRequest) {
       (clientPayload?.contactEmail && clientPayload.contactEmail.toLowerCase().trim() === normalizedEmail) ||
       (existingUser ? !reg.clients.has(existingUser.clientId) && !loadPersistentStore().clients[existingUser.clientId] : false);
 
-    if (existingUser && existingUser.clientId !== targetClient.id && !isLegacyDemoSyscraft && !isSameEmailRebind) {
+    if (
+      email &&
+      email.includes('@') &&
+      existingUser &&
+      existingUser.clientId !== targetClient.id &&
+      !isLegacyDemoSyscraft &&
+      !isSameEmailRebind
+    ) {
       const otherClient = reg.clients.get(existingUser.clientId);
       const otherCompany = otherClient ? reg.companies.get(otherClient.companyId) : undefined;
       const otherName = existingUser.clientName || otherCompany?.name || existingUser.clientId;
@@ -210,12 +241,12 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Secure Firebase Authentication Account Creation
+    // Secure Firebase Authentication Account Creation (if API key and email provided)
     const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
-    let authMethodNote = 'Account credentials configured successfully.';
+    let authMethodNote = 'Client ID credentials configured securely.';
     let firebaseUid: string | undefined = existingUser?.firebaseUid;
 
-    if (apiKey) {
+    if (apiKey && email && email.includes('@')) {
       try {
         const signUpRes = await fetch(
           `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${apiKey}`,
@@ -275,7 +306,6 @@ export async function POST(req: NextRequest) {
           }
         }
       } catch (fbErr) {
-        // Fall back gracefully in offline/sandboxed environments
         console.warn('Firebase Auth REST provisioning notice:', fbErr);
       }
     }
@@ -319,11 +349,24 @@ export async function POST(req: NextRequest) {
 
     // Update target client record
     targetClient.portalAccessStatus = 'Active';
-    targetClient.contactEmail = normalizedEmail;
+    if (email && email.includes('@')) {
+      targetClient.contactEmail = normalizedEmail;
+    }
     targetClient.portalPasswordHash = passwordHash;
-    if (targetClient.portalSettings) {
+    if (!targetClient.portalSettings) {
+      targetClient.portalSettings = {
+        enabled: true,
+        allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
+        allowedTabs: ['overview', 'campaigns', 'meetings'],
+        kpiTargets: {},
+        sharedDocIds: [],
+        portalPasswordHash: passwordHash,
+      };
+    } else {
+      targetClient.portalSettings.enabled = true;
       targetClient.portalSettings.portalPasswordHash = passwordHash;
     }
+
     if (!targetClient.portalUserIds) {
       targetClient.portalUserIds = [];
     }
@@ -335,17 +378,24 @@ export async function POST(req: NextRequest) {
 
     // Update in-memory registry
     registerPortalUser(portalUser);
+    registerCredentialHash(targetClient.id, passwordHash);
     registerCredentialHash(normalizedEmail, passwordHash);
     markEmailVerified(normalizedEmail);
     registerClient(targetClient, company);
 
-    // 6. Generate Direct Portal Login URL using canonical production domain
-    const portalUrl = getClientPortalLoginUrl(normalizedEmail, targetClient.id, req.nextUrl?.origin);
+    // 6. Generate Direct Portal Login URL with clientId (and email if provided)
+    const portalUrl = getClientPortalLoginUrl(
+      email && typeof email === 'string' && email.includes('@') ? normalizedEmail : undefined,
+      targetClient.id,
+      req.nextUrl?.origin
+    );
 
     return NextResponse.json({
       success: true,
-      message: `Client Portal access successfully created and activated for ${normalizedEmail}.`,
+      message: `Client Portal access successfully created and activated for Client ID: ${targetClient.id}.`,
       note: authMethodNote,
+      clientId: targetClient.id,
+      portalUrl,
       user: {
         id: portalUser.id,
         email: portalUser.email,
@@ -361,7 +411,6 @@ export async function POST(req: NextRequest) {
         portalAccessStatus: targetClient.portalAccessStatus,
         contactEmail: targetClient.contactEmail,
       },
-      portalUrl,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Server error creating portal access.';

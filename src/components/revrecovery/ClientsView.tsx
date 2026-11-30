@@ -40,6 +40,7 @@ import {
   Sparkles,
   Info,
   Key,
+  KeyRound,
   EyeOff,
   X,
   Link2,
@@ -170,11 +171,13 @@ export const ClientsView: React.FC = () => {
   const [showPortalConfirmPassword, setShowPortalConfirmPassword] = useState(false);
   const [isSavingAccess, setIsSavingAccess] = useState(false);
   const [lastCreatedCredentials, setLastCreatedCredentials] = useState<{
-    email: string;
+    clientId: string;
     password?: string;
     portalUrl: string;
+    email?: string;
   } | null>(null);
   const [copiedLoginLink, setCopiedLoginLink] = useState(false);
+  const [copiedClientId, setCopiedClientId] = useState(false);
   const [copiedCredentials, setCopiedCredentials] = useState(false);
   const [portalActionError, setPortalActionError] = useState<string | null>(null);
   const [portalActionSuccess, setPortalActionSuccess] = useState<string | null>(null);
@@ -328,16 +331,98 @@ export const ClientsView: React.FC = () => {
     setShowPortalPassword(true);
   };
 
-  // Save / Create Client Portal Access
+  // Copy Client ID handler
+  const handleCopyClientId = () => {
+    if (!activeClient) return;
+    navigator.clipboard.writeText(activeClient.id);
+    setCopiedClientId(true);
+    setTimeout(() => setCopiedClientId(false), 2000);
+  };
+
+  // Revoke Client Access
+  const handleRevokeClientAccess = async () => {
+    if (!activeClient) return;
+    setIsSavingAccess(true);
+    setPortalActionError(null);
+    setPortalActionSuccess(null);
+    try {
+      const res = await fetch('/api/client-portal/create-access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'revokeAccess',
+          clientId: activeClient.id,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to revoke access.');
+      }
+      await updateClient(activeClient.id, {
+        portalAccessStatus: 'Disabled',
+        portalSettings: {
+          ...(activeClient.portalSettings || {
+            enabled: false,
+            allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
+            allowedTabs: ['overview', 'campaigns', 'meetings'],
+            kpiTargets: {},
+            sharedDocIds: [],
+          }),
+          enabled: false,
+        },
+      });
+      setPortalActionSuccess(`Portal access for Client ID "${activeClient.id}" has been revoked.`);
+    } catch (err: unknown) {
+      setPortalActionError(err instanceof Error ? err.message : 'Failed to revoke access.');
+    } finally {
+      setIsSavingAccess(false);
+    }
+  };
+
+  // Restore Client Access
+  const handleRestoreClientAccess = async () => {
+    if (!activeClient) return;
+    setIsSavingAccess(true);
+    setPortalActionError(null);
+    setPortalActionSuccess(null);
+    try {
+      const res = await fetch('/api/client-portal/create-access', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'restoreAccess',
+          clientId: activeClient.id,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to restore access.');
+      }
+      await updateClient(activeClient.id, {
+        portalAccessStatus: 'Active',
+        portalSettings: {
+          ...(activeClient.portalSettings || {
+            enabled: true,
+            allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
+            allowedTabs: ['overview', 'campaigns', 'meetings'],
+            kpiTargets: {},
+            sharedDocIds: [],
+          }),
+          enabled: true,
+        },
+      });
+      setPortalActionSuccess(`Portal access for Client ID "${activeClient.id}" has been restored.`);
+    } catch (err: unknown) {
+      setPortalActionError(err instanceof Error ? err.message : 'Failed to restore access.');
+    } finally {
+      setIsSavingAccess(false);
+    }
+  };
+
+  // Set / Reset Client Password Handler
   const handleSaveClientAccess = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!activeClient) return;
-
-    const emailTrimmed = portalInviteEmail.trim().toLowerCase();
-    if (!emailTrimmed || !emailTrimmed.includes('@')) {
-      setPortalActionError('Please enter a valid client business email address.');
-      return;
-    }
 
     if (!portalPassword || portalPassword.length < 6) {
       setPortalActionError('Password must be at least 6 characters long.');
@@ -356,16 +441,15 @@ export const ClientsView: React.FC = () => {
     try {
       const passwordHash = hashPortalPassword(portalPassword);
 
-      // 1. Call server API to provision Firebase Auth and link to client
+      // Call server API to set client password and activate access
       const res = await fetch('/api/client-portal/create-access', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          action: 'setPassword',
           clientId: activeClient.id,
-          email: emailTrimmed,
           password: portalPassword,
           confirmPassword: portalConfirmPassword,
-          portalPasswordHash: passwordHash,
           name: activeCompany?.name || 'Client Representative',
           client: activeClient,
           company: activeCompany,
@@ -374,26 +458,10 @@ export const ClientsView: React.FC = () => {
 
       const data = await res.json();
       if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to create client portal access.');
+        throw new Error(data.error || 'Failed to save client access password.');
       }
 
-      // 2. Update local store state
-      const { user: linkedUser } = await inviteClientPortalUser(activeClient.id, {
-        email: emailTrimmed,
-        name: activeCompany?.name || 'Client Representative',
-        role: 'client_admin',
-      });
-
-      await updateClientPortalUser(linkedUser.id, {
-        clientId: activeClient.id,
-        clientName: activeCompany?.name || 'Client',
-        status: 'active',
-        role: 'client_admin',
-        portalPasswordHash: passwordHash,
-      });
-
       await updateClient(activeClient.id, {
-        contactEmail: emailTrimmed,
         portalAccessStatus: 'Active',
         portalPasswordHash: passwordHash,
         portalSettings: {
@@ -405,21 +473,22 @@ export const ClientsView: React.FC = () => {
             sharedDocIds: [],
           }),
           portalPasswordHash: passwordHash,
+          enabled: true,
         },
       });
 
       const portalUrl =
         sanitizePortalUrl(data.portalUrl) ||
-        getClientPortalLoginUrl(emailTrimmed, activeClient?.id);
+        getClientPortalLoginUrl(undefined, activeClient.id);
 
       setLastCreatedCredentials({
-        email: emailTrimmed,
+        clientId: activeClient.id,
         password: portalPassword,
         portalUrl,
       });
 
       setPortalActionSuccess(
-        `Client access successfully created and dashboard authorized for ${emailTrimmed}!`
+        `Portal password set and access activated for Client ID: ${activeClient.id}!`
       );
       setPortalPassword('');
       setPortalConfirmPassword('');
@@ -430,10 +499,10 @@ export const ClientsView: React.FC = () => {
     }
   };
 
-  // Admin Direct Password Reset Handler
+  // Admin Direct Password Reset Handler (from modal)
   const handleAdminResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!resetModalUser || !activeClient) return;
+    if (!activeClient) return;
 
     if (!resetNewPassword || resetNewPassword.length < 6) {
       setResetModalError('New password must be at least 6 characters long.');
@@ -449,15 +518,16 @@ export const ClientsView: React.FC = () => {
     setResetModalError(null);
 
     try {
-      const res = await fetch('/api/client-portal/reset-password', {
+      const res = await fetch('/api/client-portal/create-access', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          action: 'adminReset',
+          action: 'setPassword',
           clientId: activeClient.id,
-          email: resetModalUser.email,
-          newPassword: resetNewPassword,
+          password: resetNewPassword,
           confirmPassword: resetConfirmPassword,
+          client: activeClient,
+          company: activeCompany,
         }),
       });
 
@@ -467,12 +537,40 @@ export const ClientsView: React.FC = () => {
       }
 
       const passwordHash = hashPortalPassword(resetNewPassword);
-      await updateClientPortalUser(resetModalUser.id, {
+      if (resetModalUser) {
+        await updateClientPortalUser(resetModalUser.id, {
+          portalPasswordHash: passwordHash,
+          status: 'active',
+        });
+      }
+
+      await updateClient(activeClient.id, {
+        portalAccessStatus: 'Active',
         portalPasswordHash: passwordHash,
-        status: 'active',
+        portalSettings: {
+          ...(activeClient.portalSettings || {
+            enabled: true,
+            allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
+            allowedTabs: ['overview', 'campaigns', 'meetings'],
+            kpiTargets: {},
+            sharedDocIds: [],
+          }),
+          portalPasswordHash: passwordHash,
+          enabled: true,
+        },
       });
 
-      setPortalActionSuccess(`Password for ${resetModalUser.email} has been securely updated.`);
+      const portalUrl =
+        sanitizePortalUrl(data.portalUrl) ||
+        getClientPortalLoginUrl(undefined, activeClient.id);
+
+      setLastCreatedCredentials({
+        clientId: activeClient.id,
+        password: resetNewPassword,
+        portalUrl,
+      });
+
+      setPortalActionSuccess(`Password for Client ID "${activeClient.id}" has been securely updated.`);
       setResetModalUser(null);
       setResetNewPassword('');
       setResetConfirmPassword('');
@@ -532,12 +630,13 @@ export const ClientsView: React.FC = () => {
   };
 
   // Copy login link handler
-  const handleCopyLoginLink = (userEmail?: string) => {
-    const targetEmail = userEmail || portalInviteEmail || activeClient?.contactEmail || '';
-    const loginUrl = getClientPortalLoginUrl(targetEmail, activeClient?.id);
+  const handleCopyLoginLink = (targetId?: string) => {
+    const cId = targetId || activeClient?.id;
+    if (!cId) return;
+    const loginUrl = getClientPortalLoginUrl(undefined, cId);
     navigator.clipboard.writeText(loginUrl);
     setCopiedLoginLink(true);
-    setTimeout(() => setCopiedLoginLink(false), 3000);
+    setTimeout(() => setCopiedLoginLink(false), 2000);
   };
 
   // Direct Link Handlers
@@ -620,17 +719,22 @@ export const ClientsView: React.FC = () => {
     setTimeout(() => setCopiedDirectLink(false), 2500);
   };
 
-  // Copy full credentials message
+  // Copy full credentials message (Client ID, Password, and Portal Login URL)
   const handleCopyCredentialsMessage = () => {
-    if (!lastCreatedCredentials) return;
-    const cleanPortalUrl = sanitizePortalUrl(lastCreatedCredentials.portalUrl) || getClientPortalLoginUrl(lastCreatedCredentials.email, activeClient?.id);
+    if (!activeClient) return;
+    const cId = lastCreatedCredentials?.clientId || activeClient.id;
+    const pwd = lastCreatedCredentials?.password || portalPassword || '(Set by Admin)';
+    const cleanPortalUrl =
+      (lastCreatedCredentials?.portalUrl ? sanitizePortalUrl(lastCreatedCredentials.portalUrl) : '') ||
+      getClientPortalLoginUrl(undefined, cId);
+
     const msg = `RevRecovery Client Portal Credentials:
 
-Portal URL: ${cleanPortalUrl}
-Authorized Email: ${lastCreatedCredentials.email}
-Password: ${lastCreatedCredentials.password}
+Client ID: ${cId}
+Password: ${pwd}
+Login URL: ${cleanPortalUrl}
 
-Log in directly with these credentials to view your performance dashboard.`;
+Please sign in at the URL above using your Client ID and Password.`;
 
     navigator.clipboard.writeText(msg);
     setCopiedCredentials(true);
@@ -1756,26 +1860,116 @@ Log in directly with these credentials to view your performance dashboard.`;
                     );
                   })()}
 
-                  {/* Section 2: Alternative Access: Email & Password Authentication */}
+                  {/* Section 2: Client Portal Access Management (Client ID & Password) */}
                   <div className="p-5 rounded-xl border border-border bg-card space-y-4">
-                    <div className="flex items-center justify-between border-b border-border pb-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border pb-3">
                       <div>
                         <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-2">
-                          <Key className="w-3.5 h-3.5 text-sky-500" />
-                          <span>Alternative Access: Email & Password Authentication</span>
+                          <KeyRound className="w-4 h-4 text-sky-500" />
+                          <span>Client Portal Access Management (Client ID & Password)</span>
                         </h4>
                         <p className="text-[11px] text-muted-foreground mt-0.5">
-                          Provision standard login credentials for {activeCompany.name} representatives.
+                          Configure permanent Client ID credentials and manage portal access permissions for {activeCompany?.name || 'this organization'}.
                         </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`px-2.5 py-1 rounded-md text-xs font-semibold border ${
+                            activeClient.portalAccessStatus === 'Disabled' || activeClient.portalAccessStatus === 'Revoked'
+                              ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                              : activeClient.portalPasswordHash || activeClient.portalAccessStatus === 'Active'
+                              ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                              : 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                          }`}
+                        >
+                          {activeClient.portalAccessStatus === 'Disabled' || activeClient.portalAccessStatus === 'Revoked'
+                            ? 'Access Revoked'
+                            : activeClient.portalPasswordHash || activeClient.portalAccessStatus === 'Active'
+                            ? 'Access Active'
+                            : 'Password Not Set'}
+                        </span>
+                        {activeClient.portalAccessStatus === 'Disabled' || activeClient.portalAccessStatus === 'Revoked' ? (
+                          <button
+                            type="button"
+                            onClick={handleRestoreClientAccess}
+                            disabled={isSavingAccess}
+                            className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-xs"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Restore Access</span>
+                          </button>
+                        ) : activeClient.portalPasswordHash || activeClient.portalAccessStatus === 'Active' ? (
+                          <button
+                            type="button"
+                            onClick={handleRevokeClientAccess}
+                            disabled={isSavingAccess}
+                            className="px-3 py-1 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                          >
+                            <Lock className="w-3.5 h-3.5" />
+                            <span>Revoke Access</span>
+                          </button>
+                        ) : null}
                       </div>
                     </div>
 
-                    <form onSubmit={handleSaveClientAccess} className="space-y-4 text-xs">
+                    {/* Permanent Client ID Banner */}
+                    <div className="p-3.5 rounded-xl bg-muted/30 border border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <Shield className="w-4 h-4 text-sky-500 shrink-0" />
+                          <span className="text-muted-foreground font-medium">Permanent Client ID:</span>
+                          <span className="font-mono font-bold text-foreground text-sm bg-muted/60 px-2 py-0.5 rounded border border-border select-all">
+                            {activeClient.id}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-muted-foreground mt-1">
+                          This unique, permanent ID is automatically generated for {activeCompany?.name} and used to sign in.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={handleCopyClientId}
+                          className="px-2.5 py-1.5 bg-card hover:bg-muted border border-border rounded-lg text-[11px] font-medium text-foreground flex items-center gap-1.5 transition-colors"
+                        >
+                          {copiedClientId ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5 text-muted-foreground" />}
+                          <span>{copiedClientId ? 'Copied Client ID!' : 'Copy Client ID'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyLoginLink()}
+                          className="px-2.5 py-1.5 bg-card hover:bg-muted border border-border rounded-lg text-[11px] font-medium text-foreground flex items-center gap-1.5 transition-colors"
+                        >
+                          {copiedLoginLink ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5 text-muted-foreground" />}
+                          <span>{copiedLoginLink ? 'Copied Link!' : 'Copy Login Link'}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Set / Reset Password Form */}
+                    <form onSubmit={handleSaveClientAccess} className="space-y-4 text-xs pt-1">
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        {/* 1. Client Name (Auto-selected from existing client record) */}
+                        {/* 1. Client ID (Permanent) */}
                         <div>
                           <label className="block text-muted-foreground font-medium mb-1">
-                            Client Name (Organization)
+                            Client ID (Automatic & Permanent)
+                          </label>
+                          <input
+                            type="text"
+                            readOnly
+                            disabled
+                            value={activeClient.id}
+                            className="w-full px-3 py-2 bg-muted/30 border border-border rounded-lg text-foreground font-mono font-bold cursor-not-allowed text-xs"
+                          />
+                          <span className="text-[10px] text-muted-foreground mt-1 block">
+                            Permanent identifier for client authentication.
+                          </span>
+                        </div>
+
+                        {/* 2. Client Organization */}
+                        <div>
+                          <label className="block text-muted-foreground font-medium mb-1">
+                            Client Organization
                           </label>
                           <input
                             type="text"
@@ -1785,25 +1979,7 @@ Log in directly with these credentials to view your performance dashboard.`;
                             className="w-full px-3 py-2 bg-muted/30 border border-border rounded-lg text-foreground/80 cursor-not-allowed font-medium text-xs"
                           />
                           <span className="text-[10px] text-muted-foreground mt-1 block">
-                            Automatically selected from the client record.
-                          </span>
-                        </div>
-
-                        {/* 2. Client Email Address */}
-                        <div>
-                          <label className="block text-muted-foreground font-medium mb-1">
-                            Client Email Address *
-                          </label>
-                          <input
-                            type="email"
-                            required
-                            placeholder="client@company.com"
-                            value={portalInviteEmail}
-                            onChange={(e) => setPortalInviteEmail(e.target.value)}
-                            className="w-full px-3 py-2 bg-muted/50 border border-border rounded-lg text-foreground focus:outline-none focus:ring-1 focus:ring-primary text-xs font-mono"
-                          />
-                          <span className="text-[10px] text-muted-foreground mt-1 block">
-                            Email address used to log into the client portal.
+                            Organization profile linked to this Client ID.
                           </span>
                         </div>
                       </div>
@@ -1812,13 +1988,13 @@ Log in directly with these credentials to view your performance dashboard.`;
                         {/* 3. Password */}
                         <div>
                           <div className="flex items-center justify-between mb-1">
-                            <label className="block text-muted-foreground font-medium">Password *</label>
+                            <label className="block text-muted-foreground font-medium">Set / Reset Password *</label>
                             <button
                               type="button"
                               onClick={handleGeneratePassword}
                               className="text-[10px] text-sky-500 hover:text-sky-400 font-medium underline"
                             >
-                              Generate
+                              Generate Secure Password
                             </button>
                           </div>
                           <div className="relative">
@@ -1871,22 +2047,42 @@ Log in directly with these credentials to view your performance dashboard.`;
                         </div>
                       </div>
 
-                      {/* 5. Create Access button */}
-                      <div className="pt-2 flex justify-end">
+                      {/* Action Buttons */}
+                      <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-border/60">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleCopyCredentialsMessage}
+                            className="px-3.5 py-2 bg-card hover:bg-muted border border-border rounded-lg font-medium text-xs text-foreground flex items-center gap-1.5 transition-colors"
+                          >
+                            {copiedCredentials ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                <span className="text-emerald-500 font-semibold">Copied Credentials!</span>
+                              </>
+                            ) : (
+                              <>
+                                <Key className="w-3.5 h-3.5 text-sky-500" />
+                                <span>Copy Credentials</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+
                         <button
                           type="submit"
                           disabled={isSavingAccess}
-                          className="px-5 py-2.5 bg-sky-600 hover:bg-sky-500 text-white rounded-lg font-semibold text-xs transition-colors flex items-center justify-center gap-2 shadow-xs disabled:opacity-50"
+                          className="px-5 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-lg font-semibold text-xs transition-colors flex items-center justify-center gap-2 shadow-xs disabled:opacity-50"
                         >
                           {isSavingAccess ? (
                             <>
                               <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                              <span>Creating Account & Authorizing...</span>
+                              <span>Saving Password & Activating...</span>
                             </>
                           ) : (
                             <>
                               <Key className="w-3.5 h-3.5" />
-                              <span>Create Access</span>
+                              <span>Save Password & Activate Access</span>
                             </>
                           )}
                         </button>
@@ -1899,12 +2095,12 @@ Log in directly with these credentials to view your performance dashboard.`;
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                           <div className="flex items-center gap-2 text-emerald-400 font-semibold text-xs">
                             <CheckCircle2 className="w-4 h-4 shrink-0" />
-                            <span>Access Successfully Created — Credentials Ready</span>
+                            <span>Client Portal Credentials Configured</span>
                           </div>
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => handleCopyLoginLink(lastCreatedCredentials.email)}
+                              onClick={() => handleCopyLoginLink(lastCreatedCredentials.clientId)}
                               className="px-2.5 py-1 bg-card hover:bg-muted border border-border rounded-md text-[11px] font-medium text-foreground flex items-center gap-1 transition-colors"
                             >
                               {copiedLoginLink ? (
@@ -1941,19 +2137,19 @@ Log in directly with these credentials to view your performance dashboard.`;
 
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] bg-card/60 p-3 rounded-lg border border-border">
                           <div>
-                            <span className="text-muted-foreground block text-[10px]">Client Email:</span>
+                            <span className="text-muted-foreground block text-[10px]">Client ID:</span>
                             <span className="font-mono font-bold text-foreground truncate block">
-                              {lastCreatedCredentials.email}
+                              {lastCreatedCredentials.clientId}
                             </span>
                           </div>
                           <div>
                             <span className="text-muted-foreground block text-[10px]">Password:</span>
                             <span className="font-mono font-bold text-foreground truncate block">
-                              {lastCreatedCredentials.password}
+                              {lastCreatedCredentials.password || '(Configured)'}
                             </span>
                           </div>
                           <div>
-                            <span className="text-muted-foreground block text-[10px]">Direct Login URL:</span>
+                            <span className="text-muted-foreground block text-[10px]">Portal Login URL:</span>
                             <span className="font-mono text-muted-foreground truncate block">
                               {sanitizePortalUrl(lastCreatedCredentials.portalUrl)}
                             </span>
@@ -1974,9 +2170,9 @@ Log in directly with these credentials to view your performance dashboard.`;
                     {clientPortalUsersList.length === 0 ? (
                       <div className="p-8 rounded-xl border border-dashed border-border text-center text-xs text-muted-foreground space-y-2">
                         <Users className="w-8 h-8 mx-auto text-muted-foreground/40" />
-                        <p>No client access configured yet for {activeCompany.name}.</p>
+                        <p>No client access password configured yet for {activeCompany?.name}.</p>
                         <p className="text-[11px] text-muted-foreground/80">
-                          Use the form above to create access with email and password.
+                          Use the form above to set a password and activate portal access for Client ID: {activeClient.id}.
                         </p>
                       </div>
                     ) : (
@@ -2166,9 +2362,15 @@ Log in directly with these credentials to view your performance dashboard.`;
                   <span className="font-semibold text-foreground">{activeCompany?.name}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-muted-foreground">Authorized Email:</span>
-                  <span className="font-mono text-foreground font-semibold">{resetModalUser.email}</span>
+                  <span className="text-muted-foreground">Client ID:</span>
+                  <span className="font-mono text-foreground font-semibold">{resetModalUser.clientId || activeClient?.id}</span>
                 </div>
+                {resetModalUser.email && (
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Contact Email:</span>
+                    <span className="font-mono text-foreground">{resetModalUser.email}</span>
+                  </div>
+                )}
               </div>
 
               {resetModalError && (
