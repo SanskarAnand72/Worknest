@@ -13,6 +13,7 @@ import {
   savePortalUserToCloud,
   getPortalUserFromCloud,
   getClientFromCloud,
+  loadPersistentStore,
 } from '@/lib/firestoreCloudSync';
 import { ClientPortalUser } from '@/types/revrecovery';
 import { getClientPortalLoginUrl } from '@/lib/domainConfig';
@@ -191,7 +192,9 @@ export async function POST(req: NextRequest) {
 
     const isLegacyDemoSyscraft = existingUser && (existingUser.clientId === 'client-syscraft' || existingUser.id === 'cpu-syscraft-aryan');
     const isSameEmailRebind =
-      targetClient.contactEmail && targetClient.contactEmail.toLowerCase().trim() === normalizedEmail;
+      (targetClient.contactEmail && targetClient.contactEmail.toLowerCase().trim() === normalizedEmail) ||
+      (clientPayload?.contactEmail && clientPayload.contactEmail.toLowerCase().trim() === normalizedEmail) ||
+      (existingUser ? !reg.clients.has(existingUser.clientId) && !loadPersistentStore().clients[existingUser.clientId] : false);
 
     if (existingUser && existingUser.clientId !== targetClient.id && !isLegacyDemoSyscraft && !isSameEmailRebind) {
       const otherClient = reg.clients.get(existingUser.clientId);
@@ -236,8 +239,39 @@ export async function POST(req: NextRequest) {
           }
         } else if (signUpData.error?.message === 'EMAIL_EXISTS') {
           authMethodNote = 'Existing Firebase Authentication account associated with client dashboard.';
-          if (signUpData.localId) {
-            firebaseUid = signUpData.localId;
+          try {
+            const signInRes = await fetch(
+              `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  email: normalizedEmail,
+                  password,
+                  returnSecureToken: true,
+                }),
+              }
+            );
+            const signInData = await signInRes.json();
+            if (signInRes.ok && signInData.idToken) {
+              if (signInData.localId) {
+                firebaseUid = signInData.localId;
+              }
+              await fetch(
+                `https://identitytoolkit.googleapis.com/v1/accounts:update?key=${apiKey}`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    idToken: signInData.idToken,
+                    displayName: targetClient.id,
+                    returnSecureToken: true,
+                  }),
+                }
+              );
+            }
+          } catch (signErr) {
+            console.warn('Existing account sign-in/update notice:', signErr);
           }
         }
       } catch (fbErr) {

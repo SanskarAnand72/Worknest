@@ -30,6 +30,7 @@ function SimpleLoginForm() {
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [clientId, setClientId] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -44,11 +45,15 @@ function SimpleLoginForm() {
     initRevRecovery();
   }, [initWorkspace, initRevRecovery]);
 
-  // Pre-fill email from query param if provided (e.g. from copied login link)
+  // Pre-fill email and clientId from query param if provided (e.g. from copied login link)
   useEffect(() => {
     const urlEmail = searchParams.get('email');
     if (urlEmail) {
       setEmail(urlEmail.trim().toLowerCase());
+    }
+    const urlClient = searchParams.get('clientId') || searchParams.get('client');
+    if (urlClient) {
+      setClientId(urlClient.trim());
     }
   }, [searchParams]);
 
@@ -78,6 +83,7 @@ function SimpleLoginForm() {
         body: JSON.stringify({
           email: normalizedEmail,
           password,
+          clientId: clientId || undefined,
         }),
       });
 

@@ -1,5 +1,28 @@
 import { Client, Company, LeadDeal, Meeting, LeadActivity, EmailOutreachStatsRecord, ClientPortalUser } from '@/types/revrecovery';
 
+// Safe server-side Node module accessor (prevents webpack browser bundling errors)
+function getNodeFs() {
+  if (typeof window === 'undefined') {
+    try {
+      return require('fs');
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function getNodePath() {
+  if (typeof window === 'undefined') {
+    try {
+      return require('path');
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 const FIREBASE_API_KEY =
   process.env.NEXT_PUBLIC_FIREBASE_API_KEY || 'AIzaSyBUd4q19huYhVmL0lKXWIJuLmB0j1TzEGM';
 const FIREBASE_PROJECT_ID =
@@ -9,6 +32,85 @@ const SYSTEM_ADMIN_PASS = 'WorknestCloudSync2026!';
 
 let cachedToken: string | null = null;
 let tokenExpiresAt = 0;
+
+// ============================================================================
+// RESILIENT SERVER-SIDE PERSISTENT AUTH STORE
+// Ensures clients and authorization mappings survive server restarts, Vercel
+// cold starts, and Cloud Firestore quota limits (e.g. 429 RESOURCE_EXHAUSTED).
+// ============================================================================
+export interface PersistentAuthStore {
+  users: Record<string, ClientPortalUser>;
+  clients: Record<string, Client>;
+  companies: Record<string, Company>;
+  mappings: Record<string, ClientAuthMapping>;
+}
+
+let memoryStoreCache: PersistentAuthStore | null = null;
+
+function getPersistentFilePath(): string {
+  const p = getNodePath();
+  if (p && typeof process !== 'undefined' && process.cwd) {
+    return p.join(process.cwd(), 'src', 'data', 'client_auth_store.json');
+  }
+  return '/tmp/client_auth_store.json';
+}
+
+const TMP_FILE_PATH = '/tmp/client_auth_store.json';
+
+export function loadPersistentStore(): PersistentAuthStore {
+  if (memoryStoreCache) return memoryStoreCache;
+  let data: PersistentAuthStore = { users: {}, clients: {}, companies: {}, mappings: {} };
+
+  try {
+    const fsMod = getNodeFs();
+    if (fsMod) {
+      const persistentPath = getPersistentFilePath();
+      if (fsMod.existsSync(TMP_FILE_PATH)) {
+        const raw = fsMod.readFileSync(TMP_FILE_PATH, 'utf8');
+        data = { ...data, ...JSON.parse(raw) };
+      } else if (fsMod.existsSync(persistentPath)) {
+        const raw = fsMod.readFileSync(persistentPath, 'utf8');
+        data = { ...data, ...JSON.parse(raw) };
+      }
+    }
+  } catch (err) {
+    console.warn('Notice reading persistent auth store:', err);
+  }
+
+  memoryStoreCache = data;
+  return memoryStoreCache;
+}
+
+export function savePersistentStore(store: PersistentAuthStore): void {
+  if (!store) return;
+  memoryStoreCache = store;
+
+  // In Vitest unit testing, maintain in-memory only to prevent cross-test state pollution
+  if (process.env.VITEST) return;
+
+  try {
+    const fsMod = getNodeFs();
+    const pMod = getNodePath();
+    if (fsMod) {
+      const json = JSON.stringify(store, null, 2);
+      // Attempt write to /tmp (writable in Vercel serverless)
+      try {
+        fsMod.writeFileSync(TMP_FILE_PATH, json, 'utf8');
+      } catch (tmpErr) {}
+
+      // Attempt write to project src/data
+      try {
+        const persistentPath = getPersistentFilePath();
+        const dir = pMod ? pMod.dirname(persistentPath) : persistentPath.substring(0, Math.max(persistentPath.lastIndexOf('/'), persistentPath.lastIndexOf('\\')));
+        if (!fsMod.existsSync(dir)) fsMod.mkdirSync(dir, { recursive: true });
+        fsMod.writeFileSync(persistentPath, json, 'utf8');
+      } catch (fileErr) {}
+    }
+  } catch (err) {
+    console.warn('Notice writing persistent auth store:', err);
+  }
+}
+
 
 /**
  * Serializes standard JS value into Firestore REST API Value representation
@@ -303,7 +405,7 @@ export async function deleteEmailRecordFromCloud(
 }
 
 /**
- * Saves a client and associated company to Cloud Firestore
+ * Saves a client and associated company to Cloud Firestore and resilient persistent store
  */
 export async function saveClientToCloud(
   client: Client,
@@ -312,6 +414,19 @@ export async function saveClientToCloud(
 ): Promise<boolean> {
   if (!client || !client.id) return false;
 
+  // 1. Immediately persist to resilient local auth store (survives restarts & 429 quota limits)
+  try {
+    const store = loadPersistentStore();
+    store.clients[client.id] = { ...client, updatedAt: Date.now() };
+    if (company && company.id) {
+      store.companies[company.id] = { ...company, updatedAt: Date.now() };
+    }
+    savePersistentStore(store);
+  } catch (storeErr) {
+    console.warn('Persistent store client write notice:', storeErr);
+  }
+
+  // 2. Persist to Cloud Firestore
   const clientSaved = await saveDocToFirestore('clients', client.id, client, workspaceId);
 
   if (company && company.id) {
@@ -322,7 +437,7 @@ export async function saveClientToCloud(
 }
 
 /**
- * Fetches a client and associated company from Cloud Firestore
+ * Fetches a client and associated company from Cloud Firestore or resilient persistent store
  */
 export async function getClientFromCloud(
   clientId: string,
@@ -330,16 +445,46 @@ export async function getClientFromCloud(
 ): Promise<{ client: Client | null; company: Company | null }> {
   if (!clientId) return { client: null, company: null };
 
-  const rawClient = await getDocFromFirestore('clients', clientId, workspaceId);
-  if (!rawClient) return { client: null, company: null };
-
-  const client = rawClient as Client;
+  let client: Client | null = null;
   let company: Company | null = null;
 
-  if (client.companyId) {
-    const rawCompany = await getDocFromFirestore('companies', client.companyId, workspaceId);
-    if (rawCompany) {
-      company = rawCompany as Company;
+  // 1. Check Cloud Firestore
+  try {
+    const rawClient = await getDocFromFirestore('clients', clientId, workspaceId);
+    if (rawClient) {
+      client = rawClient as Client;
+    }
+  } catch (err) {
+    console.warn('Notice reading client from Firestore:', err);
+  }
+
+  // 2. Fall back to resilient persistent store if Firestore read returned null (e.g. 429 quota exceeded)
+  if (!client) {
+    const store = loadPersistentStore();
+    if (store.clients[clientId]) {
+      client = store.clients[clientId];
+    } else {
+      // Case-insensitive lookup
+      const foundClient = Object.values(store.clients).find(
+        (c) => c.id.toLowerCase() === clientId.toLowerCase()
+      );
+      if (foundClient) client = foundClient;
+    }
+  }
+
+  if (client && client.companyId) {
+    try {
+      const rawCompany = await getDocFromFirestore('companies', client.companyId, workspaceId);
+      if (rawCompany) {
+        company = rawCompany as Company;
+      }
+    } catch (err) {
+      console.warn('Notice reading company from Firestore:', err);
+    }
+
+    if (!company) {
+      const store = loadPersistentStore();
+      company = store.companies[client.companyId] || null;
     }
   }
 
@@ -347,26 +492,39 @@ export async function getClientFromCloud(
 }
 
 /**
- * Saves a company to Cloud Firestore
+ * Saves a company to Cloud Firestore and resilient persistent store
  */
 export async function saveCompanyToCloud(
   company: Company,
   workspaceId: string = 'ws-main'
 ): Promise<boolean> {
   if (!company || !company.id) return false;
+
+  try {
+    const store = loadPersistentStore();
+    store.companies[company.id] = { ...company, updatedAt: Date.now() };
+    savePersistentStore(store);
+  } catch (e) {}
+
   return saveDocToFirestore('companies', company.id, company, workspaceId);
 }
 
 /**
- * Reads a company from Cloud Firestore
+ * Reads a company from Cloud Firestore or resilient persistent store
  */
 export async function getCompanyFromCloud(
   companyId: string,
   workspaceId: string = 'ws-main'
 ): Promise<Company | null> {
   if (!companyId) return null;
-  const raw = await getDocFromFirestore('companies', companyId, workspaceId);
-  return (raw as Company) || null;
+
+  try {
+    const raw = await getDocFromFirestore('companies', companyId, workspaceId);
+    if (raw) return raw as Company;
+  } catch (e) {}
+
+  const store = loadPersistentStore();
+  return store.companies[companyId] || null;
 }
 
 export interface ClientAuthMapping {
@@ -378,13 +536,13 @@ export interface ClientAuthMapping {
   clientName?: string;
   companyId?: string;
   role?: string;
-  status?: 'active' | 'revoked';
+  status?: 'active' | 'invited' | 'pending' | 'revoked' | string;
   updatedAt?: number;
   createdAt?: number;
 }
 
 /**
- * Saves a permanent client authorization mapping by Firebase Auth UID and email in Cloud Firestore
+ * Saves a permanent client authorization mapping by Firebase Auth UID and email in Cloud Firestore & persistent store
  */
 export async function saveClientAuthMappingToCloud(
   mapping: ClientAuthMapping,
@@ -399,16 +557,39 @@ export async function saveClientAuthMappingToCloud(
     updatedAt: Date.now(),
   };
 
+  // 1. Immediately update persistent local store
+  try {
+    const store = loadPersistentStore();
+    if (effectiveUid) {
+      store.mappings[effectiveUid.trim()] = sanitized;
+    }
+    if (mapping.email) {
+      const existingUser = store.users[mapping.email.toLowerCase().trim()];
+      if (existingUser) {
+        store.users[mapping.email.toLowerCase().trim()] = {
+          ...existingUser,
+          firebaseUid: effectiveUid,
+          clientId: mapping.clientId,
+        };
+      }
+    }
+    savePersistentStore(store);
+  } catch (storeErr) {
+    console.warn('Persistent store mapping notice:', storeErr);
+  }
+
   let saved = true;
-  // 1. Save under portalUsers/user_<sanitizedEmail>
+  // 2. Save under clientPortalUsers and portalUsers
   if (mapping.email) {
     const emailDocId = 'user_' + mapping.email.toLowerCase().trim().replace(/[^a-zA-Z0-9_]/g, '_');
+    saved = (await saveDocToFirestore('clientPortalUsers', emailDocId, sanitized, workspaceId)) && saved;
     saved = (await saveDocToFirestore('portalUsers', emailDocId, sanitized, workspaceId)) && saved;
   }
 
-  // 2. Save under portalUsers/uid_<uid> and clientAuthMappings collection for direct UID lookup
+  // 3. Save under clientPortalUsers/uid_<uid> and clientAuthMappings collection for direct UID lookup
   if (effectiveUid) {
     const uidDocId = 'uid_' + effectiveUid.trim();
+    saved = (await saveDocToFirestore('clientPortalUsers', uidDocId, sanitized, workspaceId)) && saved;
     saved = (await saveDocToFirestore('portalUsers', uidDocId, sanitized, workspaceId)) && saved;
     saved = (await saveDocToFirestore('clientAuthMappings', effectiveUid.trim(), sanitized, workspaceId)) && saved;
   }
@@ -417,26 +598,58 @@ export async function saveClientAuthMappingToCloud(
 }
 
 /**
- * Looks up client authorization mapping by Firebase Auth UID from Cloud Firestore
+ * Looks up client authorization mapping by Firebase Auth UID from Cloud Firestore or persistent store
  */
 export async function getClientAuthMappingByUid(
   uid: string,
   workspaceId: string = 'ws-main'
 ): Promise<ClientAuthMapping | null> {
   if (!uid) return null;
-  // Check clientAuthMappings first
-  const rawMapping = await getDocFromFirestore('clientAuthMappings', uid.trim(), workspaceId);
-  if (rawMapping) return rawMapping as ClientAuthMapping;
+  const trimmedUid = uid.trim();
 
-  // Fallback to portalUsers/uid_<uid>
-  const rawUidUser = await getDocFromFirestore('portalUsers', 'uid_' + uid.trim(), workspaceId);
-  if (rawUidUser) return rawUidUser as ClientAuthMapping;
+  // 1. Check Cloud Firestore clientAuthMappings
+  try {
+    const rawMapping = await getDocFromFirestore('clientAuthMappings', trimmedUid, workspaceId);
+    if (rawMapping) return rawMapping as ClientAuthMapping;
+  } catch (e) {}
+
+  // 2. Check clientPortalUsers/uid_<uid>
+  try {
+    const rawClientPortalUser = await getDocFromFirestore('clientPortalUsers', 'uid_' + trimmedUid, workspaceId);
+    if (rawClientPortalUser) return rawClientPortalUser as ClientAuthMapping;
+  } catch (e) {}
+
+  // 3. Check portalUsers/uid_<uid>
+  try {
+    const rawUidUser = await getDocFromFirestore('portalUsers', 'uid_' + trimmedUid, workspaceId);
+    if (rawUidUser) return rawUidUser as ClientAuthMapping;
+  } catch (e) {}
+
+  // 4. Fall back to resilient persistent store
+  const store = loadPersistentStore();
+  if (store.mappings[trimmedUid]) {
+    return store.mappings[trimmedUid];
+  }
+
+  // 5. Look for user matching this firebaseUid
+  const matchingUser = Object.values(store.users).find((u) => u.firebaseUid === trimmedUid);
+  if (matchingUser) {
+    return {
+      uid: trimmedUid,
+      firebaseUid: trimmedUid,
+      email: matchingUser.email,
+      clientId: matchingUser.clientId,
+      clientName: matchingUser.clientName,
+      role: matchingUser.role,
+      status: matchingUser.status,
+    };
+  }
 
   return null;
 }
 
 /**
- * Saves a client portal user permanently to Cloud Firestore
+ * Saves a client portal user permanently to Cloud Firestore & resilient persistent store
  * Note: Never stores plaintext passwords; only secure portalPasswordHash
  */
 export async function savePortalUserToCloud(
@@ -444,10 +657,11 @@ export async function savePortalUserToCloud(
   workspaceId: string = 'ws-main'
 ): Promise<boolean> {
   if (!user || !user.email) return false;
-  const docId = 'user_' + user.email.toLowerCase().trim().replace(/[^a-zA-Z0-9_]/g, '_');
-  const sanitizedUser = {
+  const normalizedEmail = user.email.toLowerCase().trim();
+  const docId = 'user_' + normalizedEmail.replace(/[^a-zA-Z0-9_]/g, '_');
+  const sanitizedUser: ClientPortalUser = {
     id: user.id,
-    email: user.email.toLowerCase().trim(),
+    email: normalizedEmail,
     name: user.name,
     clientId: user.clientId,
     clientName: user.clientName || '',
@@ -456,45 +670,101 @@ export async function savePortalUserToCloud(
     invitedBy: user.invitedBy || 'admin',
     invitedAt: user.invitedAt || Date.now(),
     createdAt: user.createdAt || Date.now(),
-    lastLoginAt: user.lastLoginAt || null,
-    portalPasswordHash: user.portalPasswordHash || null,
-    firebaseUid: user.firebaseUid || null,
+    lastLoginAt: user.lastLoginAt || undefined,
+    portalPasswordHash: user.portalPasswordHash || undefined,
+    firebaseUid: user.firebaseUid || undefined,
     workspaceId: user.workspaceId || workspaceId,
   };
 
-  const saved = await saveDocToFirestore('portalUsers', docId, sanitizedUser, workspaceId);
+  // 1. Immediately persist to resilient local auth store (survives server cold starts & 429 quota)
+  try {
+    const store = loadPersistentStore();
+    store.users[normalizedEmail] = sanitizedUser;
+    if (user.firebaseUid) {
+      store.mappings[user.firebaseUid.trim()] = {
+        uid: user.firebaseUid.trim(),
+        firebaseUid: user.firebaseUid.trim(),
+        email: normalizedEmail,
+        clientId: user.clientId,
+        clientName: user.clientName || '',
+        role: user.role,
+        status: user.status,
+        updatedAt: Date.now(),
+      };
+    }
+    savePersistentStore(store);
+  } catch (storeErr) {
+    console.warn('Persistent store portalUser write notice:', storeErr);
+  }
+
+  // 2. Persist to Cloud Firestore: both clientPortalUsers (matching rules) and portalUsers
+  let saved = await saveDocToFirestore('clientPortalUsers', docId, sanitizedUser, workspaceId);
+  saved = (await saveDocToFirestore('portalUsers', docId, sanitizedUser, workspaceId)) || saved;
 
   // If user has firebaseUid, also index under uid_<firebaseUid> and clientAuthMappings
   if (user.firebaseUid) {
-    await saveDocToFirestore('portalUsers', 'uid_' + user.firebaseUid.trim(), sanitizedUser, workspaceId);
-    await saveDocToFirestore('clientAuthMappings', user.firebaseUid.trim(), sanitizedUser, workspaceId);
+    const uidTrimmed = user.firebaseUid.trim();
+    await saveDocToFirestore('clientPortalUsers', 'uid_' + uidTrimmed, sanitizedUser, workspaceId);
+    await saveDocToFirestore('portalUsers', 'uid_' + uidTrimmed, sanitizedUser, workspaceId);
+    await saveDocToFirestore('clientAuthMappings', uidTrimmed, sanitizedUser, workspaceId);
   }
 
   return saved;
 }
 
 /**
- * Reads a client portal user permanently from Cloud Firestore by email
+ * Reads a client portal user permanently from Cloud Firestore or resilient persistent store by email
  */
 export async function getPortalUserFromCloud(
   email: string,
   workspaceId: string = 'ws-main'
 ): Promise<ClientPortalUser | null> {
   if (!email) return null;
-  const docId = 'user_' + email.toLowerCase().trim().replace(/[^a-zA-Z0-9_]/g, '_');
-  const raw = await getDocFromFirestore('portalUsers', docId, workspaceId);
-  if (!raw) return null;
-  return raw as ClientPortalUser;
+  const normalizedEmail = email.toLowerCase().trim();
+  const docId = 'user_' + normalizedEmail.replace(/[^a-zA-Z0-9_]/g, '_');
+
+  // 1. Check Cloud Firestore clientPortalUsers (matches firestore.rules line 184)
+  try {
+    const rawClientPortalUser = await getDocFromFirestore('clientPortalUsers', docId, workspaceId);
+    if (rawClientPortalUser) return rawClientPortalUser as ClientPortalUser;
+  } catch (e) {}
+
+  // 2. Check Cloud Firestore portalUsers (backward compatibility)
+  try {
+    const raw = await getDocFromFirestore('portalUsers', docId, workspaceId);
+    if (raw) return raw as ClientPortalUser;
+  } catch (e) {}
+
+  // 3. Fall back to resilient persistent store if Firestore read returned null / 429 quota exceeded
+  const store = loadPersistentStore();
+  if (store.users[normalizedEmail]) {
+    return store.users[normalizedEmail];
+  }
+
+  // Check if any user in store has matching email
+  const matching = Object.values(store.users).find((u) => u.email.toLowerCase().trim() === normalizedEmail);
+  if (matching) return matching;
+
+  return null;
 }
 
 /**
- * Deletes a client portal user from Cloud Firestore
+ * Deletes a client portal user from Cloud Firestore and persistent store
  */
 export async function deletePortalUserFromCloud(
   email: string,
   workspaceId: string = 'ws-main'
 ): Promise<boolean> {
   if (!email) return false;
-  const docId = 'user_' + email.toLowerCase().trim().replace(/[^a-zA-Z0-9_]/g, '_');
+  const normalizedEmail = email.toLowerCase().trim();
+  const docId = 'user_' + normalizedEmail.replace(/[^a-zA-Z0-9_]/g, '_');
+
+  try {
+    const store = loadPersistentStore();
+    delete store.users[normalizedEmail];
+    savePersistentStore(store);
+  } catch (e) {}
+
+  await deleteDocFromFirestore('clientPortalUsers', docId, workspaceId);
   return deleteDocFromFirestore('portalUsers', docId, workspaceId);
 }

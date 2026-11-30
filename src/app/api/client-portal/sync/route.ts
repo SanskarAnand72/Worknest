@@ -17,6 +17,7 @@ import {
   ensureRegistryInitialized,
   registerClient,
   registerCompany,
+  registerPortalUser,
   getClientMeetings,
   getClientLeads,
   getClientActivities,
@@ -54,6 +55,13 @@ export async function GET(req: NextRequest) {
     // Multi-tenant check: if an email is provided, ensure user is authorized for requested clientId
     if (email) {
       const normalizedEmail = email.trim().toLowerCase();
+      if (!reg.portalUsers.has(normalizedEmail)) {
+        const { getPortalUserFromCloud } = await import('@/lib/firestoreCloudSync');
+        const cloudUser = await getPortalUserFromCloud(normalizedEmail);
+        if (cloudUser) {
+          registerPortalUser(cloudUser);
+        }
+      }
       const authCheck = checkClientOrganizationAuthorization(normalizedEmail, clientId);
       if (!authCheck.authorized) {
         return NextResponse.json(

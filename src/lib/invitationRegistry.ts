@@ -150,6 +150,41 @@ export function ensureRegistryInitialized(): InvitationRegistry {
       }
     });
 
+    // 4. Populate from Persistent Local Store (ensures accounts survive server restarts & cold starts)
+    try {
+      const { loadPersistentStore } = require('@/lib/firestoreCloudSync');
+      const store = loadPersistentStore();
+      if (store) {
+        Object.values(store.companies || {}).forEach((comp: any) => {
+          if (comp && comp.id) {
+            globalRegistry.companies.set(comp.id, comp);
+            const orgKey = (comp.name || comp.id).toLowerCase().trim();
+            globalRegistry.aliases.set(comp.id.toLowerCase(), orgKey);
+            globalRegistry.aliases.set(orgKey, orgKey);
+          }
+        });
+        Object.values(store.clients || {}).forEach((c: any) => {
+          if (c && c.id) {
+            globalRegistry.clients.set(c.id, c);
+            const comp = globalRegistry.companies.get(c.companyId);
+            if (comp) {
+              const orgKey = comp.name.toLowerCase().trim();
+              globalRegistry.aliases.set(c.id.toLowerCase(), orgKey);
+            }
+          }
+        });
+        Object.values(store.users || {}).forEach((u: any) => {
+          if (u && u.email) {
+            const normalizedEmail = u.email.toLowerCase().trim();
+            globalRegistry.portalUsers.set(normalizedEmail, u);
+            if (u.portalPasswordHash) {
+              globalRegistry.credentialHashes.set(normalizedEmail, u.portalPasswordHash);
+            }
+          }
+        });
+      }
+    } catch (persistErr) {}
+
     globalRegistry.isInitialized = true;
   }
 

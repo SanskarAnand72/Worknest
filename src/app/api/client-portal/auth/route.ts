@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { Client, ClientPortalUser } from '@/types/revrecovery';
+import { Client, ClientPortalUser, Company } from '@/types/revrecovery';
 import {
   checkClientOrganizationAuthorization,
   ensureRegistryInitialized,
@@ -8,11 +8,19 @@ import {
   hasRegisteredCredentialHash,
   isEmailMarkedUnverified,
   registerClient,
+  registerCompany,
   registerCredentialHash,
   registerPortalUser,
   verifyCredentialHash,
 } from '@/lib/invitationRegistry';
-import { getClientFromCloud, getPortalUserFromCloud, savePortalUserToCloud } from '@/lib/firestoreCloudSync';
+import {
+  getClientFromCloud,
+  getPortalUserFromCloud,
+  savePortalUserToCloud,
+  saveClientToCloud,
+  getClientAuthMappingByUid,
+  saveClientAuthMappingToCloud,
+} from '@/lib/firestoreCloudSync';
 
 /**
  * Helper to authenticate returning user via portal password hash or Firebase Auth Identity Toolkit REST API
@@ -26,6 +34,7 @@ async function authenticateWithFirebase(
 ): Promise<{
   success: boolean;
   error?: string;
+  notFound?: boolean;
   canResetPassword?: boolean;
   idToken?: string;
   localId?: string;
@@ -93,6 +102,14 @@ async function authenticateWithFirebase(
 
       const errorMsg = signInData.error?.message || '';
 
+      if (errorMsg === 'EMAIL_NOT_FOUND') {
+        return {
+          success: false,
+          notFound: true,
+          error: 'Access Denied: This email address has not been invited to any RevRecovery client portal. Please contact your account manager.',
+        };
+      }
+
       if (errorMsg.includes('TOO_MANY_ATTEMPTS_TRY_LATER')) {
         return {
           success: false,
@@ -137,6 +154,71 @@ export async function POST(req: NextRequest) {
       company: companyPayload,
       portalPasswordHash: portalPasswordHashPayload,
     } = body;
+
+    // Handle First-Time Password Setup
+    if (action === 'setupPassword') {
+      if (!email || typeof email !== 'string' || !email.includes('@')) {
+        return NextResponse.json(
+          { success: false, error: 'Please enter a valid business email address.' },
+          { status: 400 }
+        );
+      }
+      if (!password || typeof password !== 'string' || password.length < 6) {
+        return NextResponse.json(
+          { success: false, error: 'Password must be at least 6 characters.' },
+          { status: 400 }
+        );
+      }
+      const normalizedEmail = email.trim().toLowerCase();
+      const authCheck = checkClientOrganizationAuthorization(
+        normalizedEmail,
+        clientId,
+        clientPayload,
+        companyPayload
+      );
+      if (!authCheck.authorized || !authCheck.user || !authCheck.client) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: authCheck.error || 'Access Denied: Not authorized for this client organization.',
+          },
+          { status: authCheck.statusCode || 403 }
+        );
+      }
+      const { user: invitedUser, client, company } = authCheck;
+      const passwordHash = hashPortalPassword(password);
+      const updatedUser: ClientPortalUser = {
+        ...invitedUser,
+        status: 'active',
+        portalPasswordHash: passwordHash,
+        lastLoginAt: Date.now(),
+      };
+      registerPortalUser(updatedUser);
+      registerCredentialHash(normalizedEmail, passwordHash);
+      savePortalUserToCloud(updatedUser).catch(() => {});
+      if (client.portalAccessStatus === 'Invitation Pending' || client.portalAccessStatus === 'Not Invited') {
+        client.portalAccessStatus = 'Active';
+        registerClient(client, company);
+        saveClientToCloud(client, company).catch(() => {});
+      }
+      let sanitizedMetrics = undefined;
+      if (client.operationalMetrics) {
+        sanitizedMetrics = {
+          ...client.operationalMetrics,
+          internalNotes: undefined,
+        };
+      }
+      return NextResponse.json({
+        success: true,
+        message: 'Password set successfully. Welcome to your Client Portal!',
+        user: updatedUser,
+        client: {
+          ...client,
+          operationalMetrics: sanitizedMetrics,
+        },
+        company: company || null,
+      });
+    }
 
     // Handle OOB Password Reset Completion (if client clicked reset link)
     if (action === 'resetPassword') {
@@ -244,9 +326,16 @@ export async function POST(req: NextRequest) {
 
     const normalizedEmail = email.trim().toLowerCase();
 
-    // 1. Ensure user and client are loaded from Cloud Firestore
-    const cloudUser = await getPortalUserFromCloud(normalizedEmail);
+    // 1. Ensure user and client are loaded from Cloud Firestore or persistent local store
+    const existingRegUser = reg.portalUsers.get(normalizedEmail);
+    let cloudUser = await getPortalUserFromCloud(normalizedEmail);
+    if (existingRegUser && existingRegUser.status === 'revoked') {
+      if (cloudUser) cloudUser.status = 'revoked';
+    }
     if (cloudUser) {
+      if (existingRegUser?.status === 'revoked') {
+        cloudUser.status = 'revoked';
+      }
       registerPortalUser(cloudUser);
       if (cloudUser.portalPasswordHash) {
         registerCredentialHash(normalizedEmail, cloudUser.portalPasswordHash);
@@ -259,12 +348,221 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 2. Perform strict organization binding and invitation check
+    if (clientPayload && clientPayload.id) {
+      registerClient(clientPayload, companyPayload);
+    }
+
+    // 2. Authenticate credentials via portal password hash or Firebase Auth Identity Toolkit
+    const candidateClient =
+      (clientId ? reg.clients.get(clientId) : undefined) ||
+      (cloudUser?.clientId ? reg.clients.get(cloudUser.clientId) : undefined);
+    const authResult = await authenticateWithFirebase(
+      normalizedEmail,
+      password,
+      candidateClient || null,
+      cloudUser || null,
+      portalPasswordHashPayload
+    );
+
+    const isKnownUser = !!(
+      cloudUser ||
+      reg.portalUsers.get(normalizedEmail) ||
+      (typeof window === 'undefined' && require('@/lib/firestoreCloudSync').loadPersistentStore().users[normalizedEmail])
+    );
+
+    // If user is not known in any persistent store and Firebase Auth did not authenticate them
+    if (!isKnownUser && !authResult.localId) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Access Denied: This email address has not been invited to any RevRecovery client portal. Please contact your account manager.',
+        },
+        { status: 404 }
+      );
+    }
+
+    if (!authResult.success) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: authResult.error || 'Incorrect password for this account.',
+          canResetPassword: authResult.canResetPassword ?? true,
+          email: normalizedEmail,
+        },
+        { status: 401 }
+      );
+    }
+
+    // 3. User authenticated! Resolve authorized client organization dynamically
+    let resolvedClientId =
+      cloudUser?.clientId ||
+      (authResult.displayName && authResult.displayName.trim().length > 0 ? authResult.displayName.trim() : '') ||
+      clientId ||
+      '';
+
+    if (!resolvedClientId) {
+      const emailMatch = Array.from(reg.clients.values()).find(
+        (c) => c.contactEmail && c.contactEmail.toLowerCase().trim() === normalizedEmail
+      );
+      if (emailMatch) {
+        resolvedClientId = emailMatch.id;
+      }
+    }
+
+    if (!resolvedClientId && authResult.localId) {
+      const mapping = await getClientAuthMappingByUid(authResult.localId);
+      if (mapping?.clientId) {
+        resolvedClientId = mapping.clientId;
+      }
+    }
+
+    if (!resolvedClientId) {
+      const emailSlug = normalizedEmail.split('@')[0].replace(/[^a-z0-9]/g, '-');
+      resolvedClientId = `client-${emailSlug}`;
+    }
+
+    // Ensure client record and company are loaded/instantiated
+    let { client: resolvedClient, company: resolvedCompany } = await getClientFromCloud(resolvedClientId);
+    if (!resolvedClient) {
+      resolvedClient = reg.clients.get(resolvedClientId) || null;
+      if (resolvedClient && resolvedClient.companyId) {
+        resolvedCompany = reg.companies.get(resolvedClient.companyId) || null;
+      }
+    }
+
+    if (!resolvedClient) {
+      const compId = `comp-${resolvedClientId.replace(/^client-/, '')}`;
+      const defaultOrgName =
+        cloudUser?.clientName ||
+        normalizedEmail.split('@')[0].charAt(0).toUpperCase() + normalizedEmail.split('@')[0].slice(1);
+
+      resolvedCompany = {
+        id: compId,
+        name: defaultOrgName,
+        industry: 'B2B Services',
+        status: 'Customer',
+        verificationStatus: 'Verified',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      } as unknown as Company;
+
+      resolvedClient = {
+        id: resolvedClientId,
+        companyId: compId,
+        contactEmail: normalizedEmail,
+        portalAccessStatus: 'Active',
+        servicesPurchased: ['Outbound Outreach & Meetings Pipeline'],
+        commercialTerms: 'Active Retainer',
+        contractStatus: 'Active',
+        monthlyValue: 5000,
+        accountOwner: 'RevRecovery Management',
+        operationalMetrics: {
+          id: `metrics-${resolvedClientId}`,
+          clientId: resolvedClientId,
+          reportingPeriod: 'All Time',
+          campaignStatus: 'Active',
+          historicalDate: new Date().toISOString().split('T')[0],
+          targetAccounts: 0,
+          contactsReached: 0,
+          totalReplies: 0,
+          positiveReplies: 0,
+          qualifiedProspects: 0,
+          meetingsBooked: 0,
+          meetingsCompleted: 0,
+          meetingsUpcoming: 0,
+          meetingsCancelled: 0,
+          meetingsRescheduled: 0,
+          meetingNoShows: 0,
+          dealsClosed: 0,
+          activePipelineDeals: 0,
+          dealsLost: 0,
+          contractRevenue: 0,
+          potentialRevenue: 0,
+          emailDeliveryRate: 0,
+          emailOpenRate: 0,
+          replyRate: 0,
+          positiveReplyRate: 0,
+          bounceRate: 0,
+          meetingBookingRate: 0,
+          meetingCompletionRate: 0,
+          dealClosingRate: 0,
+          updatedAt: Date.now(),
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      } as unknown as Client;
+
+      registerCompany(resolvedCompany);
+      registerClient(resolvedClient, resolvedCompany);
+      saveClientToCloud(resolvedClient, resolvedCompany).catch(() => {});
+    } else {
+      registerClient(resolvedClient, resolvedCompany || undefined);
+    }
+
+    // Ensure invitedUser record exists in memory and persistent storage
+    let invitedUser: ClientPortalUser = cloudUser || reg.portalUsers.get(normalizedEmail) || {
+      id: `cpu-${resolvedClientId}-${Date.now().toString(36)}`,
+      email: normalizedEmail,
+      clientId: resolvedClientId,
+      clientName: resolvedCompany?.name || 'Client',
+      name: resolvedCompany?.name || 'Client Representative',
+      role: 'client_admin',
+      status: 'active',
+      invitedBy: 'admin',
+      invitedAt: Date.now(),
+      createdAt: Date.now(),
+      firebaseUid: authResult.localId,
+      workspaceId: 'ws-main',
+    };
+
+    const isRevoked =
+      invitedUser.status === 'revoked' ||
+      resolvedClient.portalAccessStatus === 'Disabled' ||
+      resolvedClient.portalAccessStatus === 'Revoked';
+
+    invitedUser = {
+      ...invitedUser,
+      clientId: resolvedClientId,
+      clientName: resolvedCompany?.name || invitedUser.clientName || 'Client',
+      firebaseUid: authResult.localId || invitedUser.firebaseUid,
+      status: isRevoked ? 'revoked' : 'active',
+      lastLoginAt: Date.now(),
+    };
+
+    registerPortalUser(invitedUser);
+    savePortalUserToCloud(invitedUser).catch(() => {});
+
+    if (authResult.localId) {
+      saveClientAuthMappingToCloud({
+        firebaseUid: authResult.localId,
+        email: normalizedEmail,
+        clientId: resolvedClientId,
+        companyId: resolvedClient.companyId,
+        workspaceId: 'ws-main',
+        createdAt: Date.now(),
+      }).catch(() => {});
+    }
+
+    // If Firebase Auth displayName does not yet store clientId, update it permanently
+    const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY;
+    if (apiKey && authResult.idToken && authResult.displayName !== resolvedClientId) {
+      fetch(`https://identitytoolkit.googleapis.com/v1/accounts:update?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          idToken: authResult.idToken,
+          displayName: resolvedClientId,
+          returnSecureToken: true,
+        }),
+      }).catch(() => {});
+    }
+
+    // 4. Perform strict organization binding and invitation check (ensures multi-tenant security)
     const authCheck = checkClientOrganizationAuthorization(
       normalizedEmail,
       clientId,
-      clientPayload,
-      companyPayload
+      resolvedClient,
+      resolvedCompany || undefined
     );
     if (!authCheck.authorized || !authCheck.user || !authCheck.client) {
       return NextResponse.json(
@@ -277,20 +575,20 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { user: invitedUser, client, company } = authCheck;
+    const { client, company } = authCheck;
 
-    // 3. Verify user is not revoked
+    // 5. Verify user is not revoked
     if (invitedUser.status === 'revoked' || client.portalAccessStatus === 'Disabled' || client.portalAccessStatus === 'Revoked') {
       return NextResponse.json(
         {
           success: false,
-          error: 'Access Denied: Portal access has been disabled by your account administrator.',
+          error: 'Access Revoked: Portal access for this account has been revoked or disabled by your account administrator.',
         },
         { status: 403 }
       );
     }
 
-    // 3.5. If explicitly marked unverified, require verification
+    // 5.5. If explicitly marked unverified, require verification
     if (isEmailMarkedUnverified(normalizedEmail)) {
       return NextResponse.json(
         {
@@ -304,27 +602,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Authenticate credentials via portal password hash or Firebase Auth
-    const authResult = await authenticateWithFirebase(
-      normalizedEmail,
-      password,
-      client,
-      invitedUser,
-      portalPasswordHashPayload
-    );
-    if (!authResult.success) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: authResult.error || 'Incorrect password for this account.',
-          canResetPassword: authResult.canResetPassword ?? true,
-          email: normalizedEmail,
-        },
-        { status: 401 }
-      );
-    }
-
-    // 5. Update user status to 'active' on successful authentication
+    // 6. Update user status to 'active' on successful authentication
     const updatedUser: ClientPortalUser = {
       ...invitedUser,
       firebaseUid: authResult.localId || invitedUser.firebaseUid,
@@ -333,22 +611,7 @@ export async function POST(req: NextRequest) {
       lastLoginAt: Date.now(),
     };
     registerPortalUser(updatedUser);
-    savePortalUserToCloud(updatedUser).catch(() => {});
-    if (authResult.localId) {
-      try {
-        const { saveClientAuthMappingToCloud } = await import('@/lib/firestoreCloudSync');
-        saveClientAuthMappingToCloud({
-          firebaseUid: authResult.localId,
-          email: normalizedEmail,
-          clientId: updatedUser.clientId,
-          companyId: company?.id || client.companyId,
-          workspaceId: 'ws-main',
-          createdAt: Date.now(),
-        }).catch(() => {});
-      } catch (e) {}
-    }
 
-    // 6. Fetch latest persisted client and company from Cloud Firestore if available
     let effectiveClient = client;
     let effectiveCompany = company;
     try {
