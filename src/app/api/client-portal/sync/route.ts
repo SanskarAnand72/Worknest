@@ -32,6 +32,18 @@ import {
   deleteEmailRecordFromRegistry,
 } from '@/lib/invitationRegistry';
 
+// In-memory sync cache with 15s TTL to protect Cloud Firestore quota and eliminate polling races
+const syncCache = new Map<string, { data: any; timestamp: number }>();
+const SYNC_CACHE_TTL_MS = 15000;
+
+function invalidateSyncCache(clientId?: string) {
+  if (clientId) {
+    syncCache.delete(clientId.toLowerCase().trim());
+  } else {
+    syncCache.clear();
+  }
+}
+
 /**
  * GET /api/client-portal/sync?clientId=...&email=...
  * Retrieves the latest verified client dashboard data from Cloud Firestore.
@@ -74,15 +86,37 @@ export async function GET(req: NextRequest) {
       }
     }
 
+    // Check fast cache first to protect quota across multi-device / multi-tab polling
+    const cacheKey = clientId.toLowerCase().trim();
+    const cached = syncCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < SYNC_CACHE_TTL_MS && !req.headers.get('x-force-refresh')) {
+      return NextResponse.json(cached.data);
+    }
+
     // 1. Fetch latest client & company record from Cloud Firestore
     let { client, company } = await getClientFromCloud(clientId);
 
-    // 2. Fall back to registry if Cloud Firestore record is not yet created
+    // 2. Fall back to registry or persistent store if Cloud Firestore record is not yet created or 429
     if (!client) {
       client = reg.clients.get(clientId) || null;
       if (client && client.companyId) {
         company = reg.companies.get(client.companyId) || null;
       }
+    }
+
+    if (!client) {
+      const { loadPersistentStore } = await import('@/lib/firestoreCloudSync');
+      const store = loadPersistentStore();
+      client = store.clients[clientId] || null;
+      if (client && client.companyId) {
+        company = company || store.companies[client.companyId] || null;
+      }
+    }
+
+    if (client && !company && client.companyId) {
+      const { loadPersistentStore } = await import('@/lib/firestoreCloudSync');
+      const store = loadPersistentStore();
+      company = store.companies[client.companyId] || reg.companies.get(client.companyId) || null;
     }
 
     if (!client) {
@@ -128,7 +162,7 @@ export async function GET(req: NextRequest) {
       ...r,
     }));
 
-    return NextResponse.json({
+    const payload = {
       success: true,
       client: {
         id: client.id,
@@ -159,7 +193,10 @@ export async function GET(req: NextRequest) {
       activities: sanitizedActivities,
       emailRecords: sanitizedEmailRecords,
       syncedAt: Date.now(),
-    });
+    };
+
+    syncCache.set(cacheKey, { data: payload, timestamp: Date.now() });
+    return NextResponse.json(payload);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Server error fetching client sync data';
     return NextResponse.json({ success: false, error: message }, { status: 500 });
@@ -211,6 +248,9 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
+
+    // Immediately invalidate server sync cache on updates
+    invalidateSyncCache(targetClientId);
 
     const reg = ensureRegistryInitialized();
 

@@ -473,10 +473,13 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
   setPortalDateFilter: (filter) => set({ portalDateFilter: filter }),
   hydrateClientPortalSession: (session) => {
     const { clientId, user, client, company } = session;
-    const activeId = clientId || user?.clientId || client?.id || null;
+    const current = get();
+    const activeId = clientId || user?.clientId || client?.id || current.portalClientId || null;
+    const resolvedUser = user !== undefined ? user : current.portalClientUser;
+
     set({
       portalClientId: activeId,
-      portalClientUser: user || null,
+      portalClientUser: resolvedUser,
       isClientPortalMode: true,
     });
 
@@ -522,11 +525,32 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
             ...data.client,
             operationalMetrics: data.metrics || data.client.operationalMetrics,
           };
+          const currentUser = get().portalClientUser || undefined;
           get().hydrateClientPortalSession({
             clientId,
+            user: currentUser,
             client: clientToHydrate,
             company: data.company,
           });
+
+          if (typeof window !== 'undefined') {
+            try {
+              const raw = localStorage.getItem('revrecovery_portal_session');
+              if (raw) {
+                const existing = JSON.parse(raw);
+                localStorage.setItem(
+                  'revrecovery_portal_session',
+                  JSON.stringify({
+                    ...existing,
+                    clientId,
+                    client: clientToHydrate,
+                    company: data.company || existing.company,
+                    timestamp: Date.now(),
+                  })
+                );
+              }
+            } catch (e) {}
+          }
 
           // Merge client's meetings if returned
           if (Array.isArray(data.meetings)) {

@@ -107,33 +107,49 @@ export const ClientPortalView: React.FC = () => {
 
   // Real-Time Background Synchronization:
   // 1. Fetch on mount immediately from Cloud Firestore
-  // 2. Poll every 5 seconds in background
+  // 2. Poll every 20 seconds in background (prevents quota exhaustion & racing)
   // 3. Auto-sync on window focus or document visibility change
+  const isSyncInFlightRef = React.useRef(false);
+
   useEffect(() => {
     if (!activeClientId) return;
 
     const clientEmail = portalClientUser?.email || sessionData?.user?.email || '';
 
     const syncLatestFromCloud = async () => {
+      if (isSyncInFlightRef.current) return;
+      isSyncInFlightRef.current = true;
       try {
-        await fetchClientPortalDataFromCloud(activeClientId, clientEmail);
+        const syncResult = await fetchClientPortalDataFromCloud(activeClientId, clientEmail);
+        if (syncResult && syncResult.user?.status === 'revoked') {
+          if (typeof window !== 'undefined') {
+            localStorage.removeItem('revrecovery_portal_session');
+            window.location.href = '/client-portal/login';
+          }
+        }
       } catch (err) {
         // silent background sync failure handling
+      } finally {
+        isSyncInFlightRef.current = false;
       }
     };
 
     // Initial mount sync
     syncLatestFromCloud();
 
-    // 5-second polling interval
+    // 20-second polling interval when visible
     const intervalId = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         syncLatestFromCloud();
       }
-    }, 5000);
+    }, 20000);
 
     // Visibility / focus event listeners
-    const handleFocus = () => syncLatestFromCloud();
+    const handleFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        syncLatestFromCloud();
+      }
+    };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         syncLatestFromCloud();

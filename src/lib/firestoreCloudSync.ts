@@ -55,7 +55,16 @@ function getPersistentFilePath(): string {
   return '/tmp/client_auth_store.json';
 }
 
-const TMP_FILE_PATH = '/tmp/client_auth_store.json';
+function getTmpFilePath(): string {
+  try {
+    const osMod = typeof window === 'undefined' ? require('os') : null;
+    const p = getNodePath();
+    if (osMod && p && osMod.tmpdir) {
+      return p.join(osMod.tmpdir(), 'client_auth_store.json');
+    }
+  } catch (e) {}
+  return '/tmp/client_auth_store.json';
+}
 
 export function loadPersistentStore(): PersistentAuthStore {
   if (memoryStoreCache) return memoryStoreCache;
@@ -65,10 +74,17 @@ export function loadPersistentStore(): PersistentAuthStore {
     const fsMod = getNodeFs();
     if (fsMod) {
       const persistentPath = getPersistentFilePath();
-      if (fsMod.existsSync(TMP_FILE_PATH)) {
-        const raw = fsMod.readFileSync(TMP_FILE_PATH, 'utf8');
+      const tmpPath = getTmpFilePath();
+
+      if (fsMod.existsSync(tmpPath)) {
+        const raw = fsMod.readFileSync(tmpPath, 'utf8');
         data = { ...data, ...JSON.parse(raw) };
-      } else if (fsMod.existsSync(persistentPath)) {
+      } else if (fsMod.existsSync('/tmp/client_auth_store.json')) {
+        const raw = fsMod.readFileSync('/tmp/client_auth_store.json', 'utf8');
+        data = { ...data, ...JSON.parse(raw) };
+      }
+
+      if (fsMod.existsSync(persistentPath)) {
         const raw = fsMod.readFileSync(persistentPath, 'utf8');
         data = { ...data, ...JSON.parse(raw) };
       }
@@ -93,10 +109,18 @@ export function savePersistentStore(store: PersistentAuthStore): void {
     const pMod = getNodePath();
     if (fsMod) {
       const json = JSON.stringify(store, null, 2);
-      // Attempt write to /tmp (writable in Vercel serverless)
+      const tmpPath = getTmpFilePath();
+
+      // Write to OS temp dir (writable in Vercel serverless / Linux / Windows)
       try {
-        fsMod.writeFileSync(TMP_FILE_PATH, json, 'utf8');
-      } catch (tmpErr) {}
+        fsMod.writeFileSync(tmpPath, json, 'utf8');
+      } catch (tmpErr) { }
+
+      if (tmpPath !== '/tmp/client_auth_store.json') {
+        try {
+          fsMod.writeFileSync('/tmp/client_auth_store.json', json, 'utf8');
+        } catch (e) {}
+      }
 
       // Attempt write to project src/data
       try {
@@ -104,7 +128,7 @@ export function savePersistentStore(store: PersistentAuthStore): void {
         const dir = pMod ? pMod.dirname(persistentPath) : persistentPath.substring(0, Math.max(persistentPath.lastIndexOf('/'), persistentPath.lastIndexOf('\\')));
         if (!fsMod.existsSync(dir)) fsMod.mkdirSync(dir, { recursive: true });
         fsMod.writeFileSync(persistentPath, json, 'utf8');
-      } catch (fileErr) {}
+      } catch (fileErr) { }
     }
   } catch (err) {
     console.warn('Notice writing persistent auth store:', err);
@@ -504,7 +528,7 @@ export async function saveCompanyToCloud(
     const store = loadPersistentStore();
     store.companies[company.id] = { ...company, updatedAt: Date.now() };
     savePersistentStore(store);
-  } catch (e) {}
+  } catch (e) { }
 
   return saveDocToFirestore('companies', company.id, company, workspaceId);
 }
@@ -521,7 +545,7 @@ export async function getCompanyFromCloud(
   try {
     const raw = await getDocFromFirestore('companies', companyId, workspaceId);
     if (raw) return raw as Company;
-  } catch (e) {}
+  } catch (e) { }
 
   const store = loadPersistentStore();
   return store.companies[companyId] || null;
@@ -611,19 +635,19 @@ export async function getClientAuthMappingByUid(
   try {
     const rawMapping = await getDocFromFirestore('clientAuthMappings', trimmedUid, workspaceId);
     if (rawMapping) return rawMapping as ClientAuthMapping;
-  } catch (e) {}
+  } catch (e) { }
 
   // 2. Check clientPortalUsers/uid_<uid>
   try {
     const rawClientPortalUser = await getDocFromFirestore('clientPortalUsers', 'uid_' + trimmedUid, workspaceId);
     if (rawClientPortalUser) return rawClientPortalUser as ClientAuthMapping;
-  } catch (e) {}
+  } catch (e) { }
 
   // 3. Check portalUsers/uid_<uid>
   try {
     const rawUidUser = await getDocFromFirestore('portalUsers', 'uid_' + trimmedUid, workspaceId);
     if (rawUidUser) return rawUidUser as ClientAuthMapping;
-  } catch (e) {}
+  } catch (e) { }
 
   // 4. Fall back to resilient persistent store
   const store = loadPersistentStore();
@@ -727,13 +751,13 @@ export async function getPortalUserFromCloud(
   try {
     const rawClientPortalUser = await getDocFromFirestore('clientPortalUsers', docId, workspaceId);
     if (rawClientPortalUser) return rawClientPortalUser as ClientPortalUser;
-  } catch (e) {}
+  } catch (e) { }
 
   // 2. Check Cloud Firestore portalUsers (backward compatibility)
   try {
     const raw = await getDocFromFirestore('portalUsers', docId, workspaceId);
     if (raw) return raw as ClientPortalUser;
-  } catch (e) {}
+  } catch (e) { }
 
   // 3. Fall back to resilient persistent store if Firestore read returned null / 429 quota exceeded
   const store = loadPersistentStore();
@@ -763,7 +787,7 @@ export async function deletePortalUserFromCloud(
     const store = loadPersistentStore();
     delete store.users[normalizedEmail];
     savePersistentStore(store);
-  } catch (e) {}
+  } catch (e) { }
 
   await deleteDocFromFirestore('clientPortalUsers', docId, workspaceId);
   return deleteDocFromFirestore('portalUsers', docId, workspaceId);

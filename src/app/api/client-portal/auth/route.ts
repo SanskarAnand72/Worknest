@@ -417,11 +417,33 @@ export async function POST(req: NextRequest) {
     }
 
     if (!resolvedClientId) {
-      const emailSlug = normalizedEmail.split('@')[0].replace(/[^a-z0-9]/g, '-');
-      resolvedClientId = `client-${emailSlug}`;
+      const store = (typeof window === 'undefined' && require('@/lib/firestoreCloudSync').loadPersistentStore());
+      if (store) {
+        const userFromStore = store.users[normalizedEmail];
+        if (userFromStore?.clientId) {
+          resolvedClientId = userFromStore.clientId;
+        } else {
+          const clientMatch = Object.values(store.clients || {}).find(
+            (c: any) => c.contactEmail && c.contactEmail.toLowerCase().trim() === normalizedEmail
+          ) as Client | undefined;
+          if (clientMatch) {
+            resolvedClientId = clientMatch.id;
+          }
+        }
+      }
     }
 
-    // Ensure client record and company are loaded/instantiated
+    if (!resolvedClientId) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Access Denied: This account is not associated with any active client organization. Please contact your account manager.',
+        },
+        { status: 403 }
+      );
+    }
+
+    // Ensure client record and company are loaded from Cloud Firestore, registry, or persistent store
     let { client: resolvedClient, company: resolvedCompany } = await getClientFromCloud(resolvedClientId);
     if (!resolvedClient) {
       resolvedClient = reg.clients.get(resolvedClientId) || null;
@@ -431,73 +453,51 @@ export async function POST(req: NextRequest) {
     }
 
     if (!resolvedClient) {
-      const compId = `comp-${resolvedClientId.replace(/^client-/, '')}`;
-      const defaultOrgName =
-        cloudUser?.clientName ||
-        normalizedEmail.split('@')[0].charAt(0).toUpperCase() + normalizedEmail.split('@')[0].slice(1);
-
-      resolvedCompany = {
-        id: compId,
-        name: defaultOrgName,
-        industry: 'B2B Services',
-        status: 'Customer',
-        verificationStatus: 'Verified',
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      } as unknown as Company;
-
-      resolvedClient = {
-        id: resolvedClientId,
-        companyId: compId,
-        contactEmail: normalizedEmail,
-        portalAccessStatus: 'Active',
-        servicesPurchased: ['Outbound Outreach & Meetings Pipeline'],
-        commercialTerms: 'Active Retainer',
-        contractStatus: 'Active',
-        monthlyValue: 5000,
-        accountOwner: 'RevRecovery Management',
-        operationalMetrics: {
-          id: `metrics-${resolvedClientId}`,
-          clientId: resolvedClientId,
-          reportingPeriod: 'All Time',
-          campaignStatus: 'Active',
-          historicalDate: new Date().toISOString().split('T')[0],
-          targetAccounts: 0,
-          contactsReached: 0,
-          totalReplies: 0,
-          positiveReplies: 0,
-          qualifiedProspects: 0,
-          meetingsBooked: 0,
-          meetingsCompleted: 0,
-          meetingsUpcoming: 0,
-          meetingsCancelled: 0,
-          meetingsRescheduled: 0,
-          meetingNoShows: 0,
-          dealsClosed: 0,
-          activePipelineDeals: 0,
-          dealsLost: 0,
-          contractRevenue: 0,
-          potentialRevenue: 0,
-          emailDeliveryRate: 0,
-          emailOpenRate: 0,
-          replyRate: 0,
-          positiveReplyRate: 0,
-          bounceRate: 0,
-          meetingBookingRate: 0,
-          meetingCompletionRate: 0,
-          dealClosingRate: 0,
-          updatedAt: Date.now(),
-        },
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      } as unknown as Client;
-
-      registerCompany(resolvedCompany);
-      registerClient(resolvedClient, resolvedCompany);
-      saveClientToCloud(resolvedClient, resolvedCompany).catch(() => {});
-    } else {
-      registerClient(resolvedClient, resolvedCompany || undefined);
+      const store = (typeof window === 'undefined' && require('@/lib/firestoreCloudSync').loadPersistentStore());
+      if (store && store.clients[resolvedClientId]) {
+        resolvedClient = store.clients[resolvedClientId];
+        if (resolvedClient && resolvedClient.companyId) {
+          resolvedCompany = store.companies[resolvedClient.companyId] || null;
+        }
+      }
     }
+
+    if (!resolvedClient) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Client organization record could not be retrieved from the database. Please contact your account manager.',
+        },
+        { status: 404 }
+      );
+    }
+
+    if (!resolvedCompany && resolvedClient.companyId) {
+      const store = (typeof window === 'undefined' && require('@/lib/firestoreCloudSync').loadPersistentStore());
+      resolvedCompany = (store?.companies[resolvedClient.companyId]) || reg.companies.get(resolvedClient.companyId) || null;
+    }
+
+    if (!resolvedCompany) {
+      const store = (typeof window === 'undefined' && require('@/lib/firestoreCloudSync').loadPersistentStore());
+      const allCompanies: Company[] = [
+        ...((Object.values(store?.companies || {})) as Company[]),
+        ...Array.from(reg.companies.values()),
+      ];
+      resolvedCompany = allCompanies.find((c) => c.id === resolvedClient!.companyId) || null;
+    }
+
+    if (!resolvedCompany) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Client company profile could not be retrieved. Please contact your account manager.',
+        },
+        { status: 404 }
+      );
+    }
+
+    registerCompany(resolvedCompany);
+    registerClient(resolvedClient, resolvedCompany);
 
     // Ensure invitedUser record exists in memory and persistent storage
     let invitedUser: ClientPortalUser = cloudUser || reg.portalUsers.get(normalizedEmail) || {
@@ -640,22 +640,8 @@ export async function POST(req: NextRequest) {
     let sanitizedMetrics = undefined;
     if (effectiveClient.operationalMetrics) {
       sanitizedMetrics = {
-        id: effectiveClient.operationalMetrics.id,
-        clientId: effectiveClient.operationalMetrics.clientId,
-        reportingPeriod: effectiveClient.operationalMetrics.reportingPeriod,
-        campaignStatus: effectiveClient.operationalMetrics.campaignStatus,
-        targetAccounts: effectiveClient.operationalMetrics.targetAccounts,
-        contactsReached: effectiveClient.operationalMetrics.contactsReached,
-        totalReplies: effectiveClient.operationalMetrics.totalReplies,
-        positiveReplies: effectiveClient.operationalMetrics.positiveReplies,
-        qualifiedProspects: effectiveClient.operationalMetrics.qualifiedProspects,
-        meetingsBooked: effectiveClient.operationalMetrics.meetingsBooked,
-        meetingsCompleted: effectiveClient.operationalMetrics.meetingsCompleted,
-        dealsClosed: effectiveClient.operationalMetrics.dealsClosed,
-        revenueGenerated: effectiveClient.operationalMetrics.revenueGenerated,
-        updatedBy: effectiveClient.operationalMetrics.updatedBy,
-        updatedAt: effectiveClient.operationalMetrics.updatedAt,
-        createdAt: effectiveClient.operationalMetrics.createdAt,
+        ...effectiveClient.operationalMetrics,
+        internalNotes: undefined, // strictly hidden from client
       };
     }
 
