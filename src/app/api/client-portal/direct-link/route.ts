@@ -18,11 +18,13 @@ import {
 import { isEmulatorEnvironment, isFirebaseAdminConfigured } from '@/lib/firebaseAdmin';
 import { assertNotClientUserForAdminApi } from '@/lib/portalSession';
 
+export const runtime = 'nodejs';
+
 function isOfflineVitestMode(): boolean {
   return Boolean(
     process.env.VITEST &&
-      !isEmulatorEnvironment() &&
-      process.env.RUN_LIVE_FIREBASE_TESTS !== 'true'
+    !isEmulatorEnvironment() &&
+    process.env.RUN_LIVE_FIREBASE_TESTS !== 'true'
   );
 }
 
@@ -253,7 +255,7 @@ export async function POST(req: NextRequest) {
     if (!requestOrigin && req.url) {
       try {
         requestOrigin = new URL(req.url).origin;
-      } catch {}
+      } catch { }
     }
     const origin = getAppOrigin(requestOrigin);
     // Point directly to /client-portal/access?token=... so direct links stay isolated from /client-portal/dashboard

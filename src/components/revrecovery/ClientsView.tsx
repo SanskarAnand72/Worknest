@@ -439,9 +439,13 @@ export const ClientsView: React.FC = () => {
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to save client access password.');
+        const detail = data?.diagnostic ? ` (${data.diagnostic})` : '';
+        if (res.status === 403 && !data?.error?.includes('Clear Client Session')) {
+          throw new Error(`${data?.error || 'Admin access blocked by an active Client Portal session.'}${detail}`);
+        }
+        throw new Error(`${data?.error || 'Failed to save client access password.'}${detail}`);
       }
 
       // create-access has already persisted the client in Firestore; update local Admin state cleanly
@@ -449,6 +453,9 @@ export const ClientsView: React.FC = () => {
         activeClient.id,
         {
           portalAccessStatus: 'Active',
+          portalUserIds: Array.isArray(data?.client?.portalUserIds)
+            ? data.client.portalUserIds
+            : activeClient.portalUserIds,
           portalSettings: {
             ...(activeClient.portalSettings || {
               enabled: true,
@@ -2049,6 +2056,39 @@ Please sign in at the URL above using your Client ID and Password.`;
                           </div>
                         </div>
                       </div>
+
+                      {/* Inline Feedback Alerts above submit button */}
+                      {portalActionError && (
+                        <div className="p-3 bg-destructive/10 border border-destructive/20 text-destructive rounded-lg text-xs flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <AlertCircle className="w-4 h-4 shrink-0" />
+                            <span>{portalActionError}</span>
+                          </div>
+                          {portalActionError.toLowerCase().includes('client portal session') && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await fetch('/api/client-portal/auth', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ action: 'logout' }),
+                                }).catch(() => {});
+                                setPortalActionError(null);
+                              }}
+                              className="px-2.5 py-1 bg-destructive text-destructive-foreground rounded font-medium text-[11px] hover:opacity-90"
+                            >
+                              Clear Client Session
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {portalActionSuccess && (
+                        <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 rounded-lg text-xs flex items-center gap-2">
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <span>{portalActionSuccess}</span>
+                        </div>
+                      )}
 
                       {/* Action Buttons */}
                       <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-border/60">

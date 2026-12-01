@@ -14,11 +14,13 @@ import {
   SESSION_TTL_MS,
 } from '@/lib/portalSession';
 
+export const runtime = 'nodejs';
+
 function isOfflineVitestMode(): boolean {
   return Boolean(
     process.env.VITEST &&
-      !isEmulatorEnvironment() &&
-      process.env.RUN_LIVE_FIREBASE_TESTS !== 'true'
+    !isEmulatorEnvironment() &&
+    process.env.RUN_LIVE_FIREBASE_TESTS !== 'true'
   );
 }
 

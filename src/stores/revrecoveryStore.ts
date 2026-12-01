@@ -1196,7 +1196,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     if (isBrowser) {
       try {
         const company = get().companies.find((comp) => comp.id === newClient.companyId);
-        await fetch('/api/client-portal/sync', {
+        const syncRes = await fetch('/api/client-portal/sync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1206,7 +1206,15 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
             company,
           }),
         });
+        if (!syncRes.ok) {
+          const errData = await syncRes.json().catch(() => ({}));
+          set({ saveStatus: 'error' });
+          console.error('[CloudSync] Failed to persist new client:', errData.error || syncRes.status);
+        } else {
+          set({ saveStatus: 'saved' });
+        }
       } catch (syncErr) {
+        set({ saveStatus: 'error' });
         console.warn('[CloudSync] Sync notice in addClient:', syncErr);
       }
     }

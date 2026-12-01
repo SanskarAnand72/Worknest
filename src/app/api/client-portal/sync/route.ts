@@ -45,6 +45,8 @@ import {
   normalizeMeetingRecord,
 } from '@/lib/normalizers';
 
+export const runtime = 'nodejs';
+
 function isOfflineVitestMode(): boolean {
   return Boolean(
     process.env.VITEST &&

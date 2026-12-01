@@ -18,8 +18,10 @@ import {
   saveClientAuthMappingToCloud,
   loadPersistentStore,
 } from '@/lib/firestoreCloudSync';
-import { getAdminAuth, isEmulatorEnvironment, isFirebaseAdminConfigured } from '@/lib/firebaseAdmin';
+import { getAdminAuth, getAdminDiagnosticError, isEmulatorEnvironment, isFirebaseAdminConfigured } from '@/lib/firebaseAdmin';
 import { assertNotClientUserForAdminApi } from '@/lib/portalSession';
+
+export const runtime = 'nodejs';
 
 function isOfflineVitestMode(): boolean {
   return Boolean(process.env.VITEST && !isEmulatorEnvironment() && process.env.RUN_LIVE_FIREBASE_TESTS !== 'true');
@@ -318,6 +320,7 @@ export async function POST(req: NextRequest) {
             success: false,
             code: 'ADMIN_SDK_NOT_CONFIGURED',
             error: 'Firebase Admin Auth could not be initialized.',
+            diagnostic: getAdminDiagnosticError() || undefined,
           },
           { status: 503 }
         );

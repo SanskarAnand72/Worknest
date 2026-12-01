@@ -282,9 +282,11 @@ export interface Client {
 }
 
 export function getClientPortalAccessStatus(client: Client, portalUsers: ClientPortalUser[]): PortalAccessStatus {
+  if (client.portalSettings && !client.portalSettings.enabled) {
+    return 'Revoked';
+  }
   if (client.portalAccessStatus && client.portalAccessStatus !== 'Not Invited') {
-    // If explicitly stored
-    if (client.portalSettings && !client.portalSettings.enabled) return 'Revoked';
+    return client.portalAccessStatus;
   }
   const usersForClient = portalUsers.filter(
     (u) =>
