@@ -39,6 +39,11 @@ import {
   getVerifiedPortalSession,
   sanitizeClientForPortal,
 } from '@/lib/portalSession';
+import {
+  normalizeActivityRecord,
+  normalizeLeadRecord,
+  normalizeMeetingRecord,
+} from '@/lib/normalizers';
 
 function isOfflineVitestMode(): boolean {
   return Boolean(
@@ -453,10 +458,16 @@ export async function GET(req: NextRequest) {
         );
       }
 
-      // Defense-in-depth strict filter so no foreign record can ever appear
-      clientMeetings = mList.filter((m) => m.relatedClientId === client!.id);
-      clientLeads = lList.filter((l) => l.clientId === client!.id);
-      clientActivities = aList.filter((a) => a.clientId === client!.id);
+      // Defense-in-depth strict filter so no foreign record can ever appear + normalize schema
+      clientMeetings = mList
+        .filter((m) => m.relatedClientId === client!.id)
+        .map(normalizeMeetingRecord);
+      clientLeads = lList
+        .filter((l) => l.clientId === client!.id)
+        .map(normalizeLeadRecord);
+      clientActivities = aList
+        .filter((a) => a.clientId === client!.id)
+        .map(normalizeActivityRecord);
       clientEmailRecords = eList.filter((r) => r.clientId === client!.id);
     }
 

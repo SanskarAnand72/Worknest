@@ -219,7 +219,7 @@ export const TasksView: React.FC = () => {
                   )}
 
                   {/* Subtasks */}
-                  {task.subtasks.length > 0 && (
+                  {Array.isArray(task.subtasks) && task.subtasks.length > 0 && (
                     <div className="mt-2 space-y-1">
                       {task.subtasks.map((st) => (
                         <div

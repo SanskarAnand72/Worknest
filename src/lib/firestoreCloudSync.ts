@@ -14,6 +14,13 @@ import {
   isFirebaseAdminConfigured,
   getFirebaseProjectId,
 } from './firebaseAdmin';
+import {
+  normalizeActivityRecord,
+  normalizeClientRecord,
+  normalizeCompanyRecord,
+  normalizeLeadRecord,
+  normalizeMeetingRecord,
+} from './normalizers';
 
 const FIREBASE_API_KEY = process.env.NEXT_PUBLIC_FIREBASE_API_KEY || '';
 
@@ -541,9 +548,18 @@ export async function listWorkspaceCollectionFromCloud<T = Record<string, any>>(
 
   try {
     const snap = await db.collection('workspaces').doc(workspaceId).collection(collectionName).get();
+    const docs = snap.docs.map((d) => {
+      const raw = { id: d.id, ...(d.data() as Record<string, any>) };
+      if (collectionName === 'clients') return normalizeClientRecord(raw as any);
+      if (collectionName === 'companies') return normalizeCompanyRecord(raw as any);
+      if (collectionName === 'meetings') return normalizeMeetingRecord(raw as any);
+      if (collectionName === 'leads') return normalizeLeadRecord(raw as any);
+      if (collectionName === 'activities') return normalizeActivityRecord(raw as any);
+      return raw;
+    });
     return {
       ok: true,
-      data: snap.docs.map((d) => d.data() as T),
+      data: docs as T[],
       statusCode: 200,
     };
   } catch (err: any) {
@@ -728,10 +744,11 @@ export async function getClientFromCloud(
     };
   }
 
-  const client = clientRes.data || null;
-  if (!client) {
+  const rawClient = clientRes.data || null;
+  if (!rawClient) {
     return { client: null, company: null, errorCode: 404 };
   }
+  const client = normalizeClientRecord({ ...rawClient, id: rawClient.id || cleanId });
 
   let company: Company | null = null;
   if (client.companyId) {
@@ -742,7 +759,7 @@ export async function getClientFromCloud(
       bearerIdToken
     );
     if (compRes.ok && compRes.data) {
-      company = compRes.data;
+      company = normalizeCompanyRecord({ ...compRes.data, id: compRes.data.id || client.companyId });
     }
   }
 

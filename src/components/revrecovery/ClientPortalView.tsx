@@ -550,7 +550,9 @@ export const ClientPortalView: React.FC = () => {
             { id: 'projects', label: 'Deliverables & Sprints', icon: <Layers className="w-3.5 h-3.5" /> },
             { id: 'documents', label: 'Shared Reports & Strategy', icon: <FileText className="w-3.5 h-3.5" /> },
           ].map((tab) => {
-            const isAllowed = settings?.allowedTabs.includes(tab.id as any) ?? true;
+            const isAllowed = Array.isArray(settings?.allowedTabs)
+              ? settings!.allowedTabs.includes(tab.id as any)
+              : true;
             if (!isAllowed) return null;
 
             return (

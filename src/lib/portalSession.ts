@@ -2,12 +2,13 @@ import crypto from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { Client } from '@/types/revrecovery';
 import { getAdminAuth, isEmulatorEnvironment, isFirebaseAdminConfigured } from './firebaseAdmin';
+import { normalizeClientRecord } from './normalizers';
 
 /**
- * Strips sensitive fields and legacy metric hacks before returning a Client object to the portal UI.
+ * Normalizes and strips sensitive fields before returning a Client object to the portal UI.
  */
 export function sanitizeClientForPortal(client: Client): Client {
-  const cloned: any = { ...client };
+  const cloned: any = normalizeClientRecord(client);
 
   if (cloned.portalSettings && typeof cloned.portalSettings === 'object') {
     const cleanSettings = { ...cloned.portalSettings };

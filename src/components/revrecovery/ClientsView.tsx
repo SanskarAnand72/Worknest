@@ -877,8 +877,11 @@ Please sign in at the URL above using your Client ID and Password.`;
             ) : (
               displayedClients.map((client) => {
                 const comp = companies.find((c) => c.id === client.companyId);
-                const completedSteps = client.onboardingChecklist.filter((s) => s.completed).length;
-                const totalSteps = client.onboardingChecklist.length;
+                const checklist = Array.isArray(client.onboardingChecklist)
+                  ? client.onboardingChecklist
+                  : [];
+                const completedSteps = checklist.filter((s) => s.completed).length;
+                const totalSteps = checklist.length;
                 const onboardingPct = totalSteps > 0 ? Math.round((completedSteps / totalSteps) * 100) : 0;
                 const clientStatus = getClientPortalAccessStatus(client, clientPortalUsers);
 
@@ -1201,7 +1204,10 @@ Please sign in at the URL above using your Client ID and Password.`;
                       <div className="pt-2 border-t border-border">
                         <span className="text-muted-foreground block text-[11px]">Services Purchased:</span>
                         <div className="flex flex-wrap gap-1.5 mt-1">
-                          {activeClient.servicesPurchased.map((svc, i) => (
+                          {(Array.isArray(activeClient.servicesPurchased)
+                            ? activeClient.servicesPurchased
+                            : []
+                          ).map((svc, i) => (
                             <span key={i} className="px-2 py-0.5 rounded-md bg-muted text-[11px] font-medium">
                               {svc}
                             </span>
@@ -1264,13 +1270,24 @@ Please sign in at the URL above using your Client ID and Password.`;
                         </p>
                       </div>
                       <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-accent/15 text-accent font-mono">
-                        {activeClient.onboardingChecklist.filter((s) => s.completed).length} /{' '}
-                        {activeClient.onboardingChecklist.length} Complete
+                        {(Array.isArray(activeClient.onboardingChecklist)
+                          ? activeClient.onboardingChecklist
+                          : []
+                        ).filter((s) => s.completed).length}{' '}
+                        /{' '}
+                        {(Array.isArray(activeClient.onboardingChecklist)
+                          ? activeClient.onboardingChecklist
+                          : []
+                        ).length}{' '}
+                        Complete
                       </span>
                     </div>
 
                     <div className="space-y-1.5">
-                      {activeClient.onboardingChecklist.map((step) => (
+                      {(Array.isArray(activeClient.onboardingChecklist)
+                        ? activeClient.onboardingChecklist
+                        : []
+                      ).map((step) => (
                         <div
                           key={step.id}
                           onClick={() => toggleOnboardingItem(activeClient.id, step.id)}

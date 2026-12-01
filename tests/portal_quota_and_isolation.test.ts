@@ -241,4 +241,32 @@ describe('Portal Security, Quota Handling & Client Isolation Unit Integration', 
     const quotaJson = await quotaSyncRes.json();
     expect(quotaJson.code).toBe('QUOTA_EXCEEDED');
   });
+
+  it('4. Normalizes partial/legacy Firestore client, meeting, and task records without dropping existing fields', async () => {
+    const { normalizeClientRecord, normalizeMeetingRecord, normalizeTaskRecord } = await import('@/lib/normalizers');
+
+    const partialClient = normalizeClientRecord({
+      id: 'legacy-client-1',
+      portalAccessStatus: 'Active',
+      portalSettings: { enabled: true } as any,
+      operationalMetrics: { dealsClosed: 7 } as any,
+    });
+
+    expect(Array.isArray(partialClient.onboardingChecklist)).toBe(true);
+    expect(partialClient.onboardingChecklist.filter((s) => s.completed).length).toBe(0);
+    expect(Array.isArray(partialClient.servicesPurchased)).toBe(true);
+    expect(Array.isArray(partialClient.portalUserIds)).toBe(true);
+    expect(Array.isArray(partialClient.portalSettings?.allowedTabs)).toBe(true);
+    expect(partialClient.portalSettings?.allowedTabs.includes('overview')).toBe(true);
+    expect(partialClient.discoveryQuestionnaire.targetMarket).toBe('');
+    expect(partialClient.operationalMetrics?.dealsClosed).toBe(7);
+
+    const partialMeeting = normalizeMeetingRecord({ id: 'legacy-meeting-1' });
+    expect(partialMeeting.actionItems.filter((a) => !a.convertedToTaskId).length).toBe(0);
+    expect(Array.isArray(partialMeeting.rescheduleHistory)).toBe(true);
+
+    const partialTask = normalizeTaskRecord({ id: 'legacy-task-1' });
+    expect(Array.isArray(partialTask.subtasks)).toBe(true);
+    expect(Array.isArray(partialTask.labels)).toBe(true);
+  });
 });

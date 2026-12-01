@@ -58,7 +58,10 @@ export const MeetingsView: React.FC = () => {
     };
 
     await updateMeeting(activeMeeting.id, {
-      actionItems: [...activeMeeting.actionItems, newItem],
+      actionItems: [
+        ...(Array.isArray(activeMeeting.actionItems) ? activeMeeting.actionItems : []),
+        newItem,
+      ],
     });
 
     setNewActionItemTitle('');
@@ -166,7 +169,8 @@ export const MeetingsView: React.FC = () => {
           </div>
           <div className="divide-y divide-border">
             {meetings.map((m) => {
-              const pendingActions = m.actionItems.filter((a) => !a.convertedToTaskId).length;
+              const items = Array.isArray(m.actionItems) ? m.actionItems : [];
+              const pendingActions = items.filter((a) => !a.convertedToTaskId).length;
               const comp = companies.find((c) => c.id === m.relatedCompanyId);
 
               return (
@@ -189,7 +193,7 @@ export const MeetingsView: React.FC = () => {
                     <span className="font-mono text-[11px]">{m.date}</span>
                   </div>
 
-                  {m.actionItems.length > 0 && (
+                  {items.length > 0 && (
                     <div className="mt-2 text-[11px] text-accent font-medium flex items-center gap-1">
                       <CheckSquare className="w-3 h-3" />
                       <span>{pendingActions} action item(s) to convert</span>
@@ -289,13 +293,13 @@ export const MeetingsView: React.FC = () => {
                   </p>
                 </div>
                 <span className="text-xs font-mono font-semibold text-accent">
-                  {activeMeeting.actionItems.length} items logged
+                  {(Array.isArray(activeMeeting.actionItems) ? activeMeeting.actionItems : []).length} items logged
                 </span>
               </div>
 
               {/* Action items list */}
               <div className="space-y-2">
-                {activeMeeting.actionItems.map((act) => (
+                {(Array.isArray(activeMeeting.actionItems) ? activeMeeting.actionItems : []).map((act) => (
                   <div
                     key={act.id}
                     className="p-3 bg-card border border-border rounded-xl flex items-center justify-between text-xs"

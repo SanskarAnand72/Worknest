@@ -42,6 +42,15 @@ import {
 } from '@/lib/revrecoveryStorage';
 import { generateId } from '@/lib/utils';
 import { getClientPortalLoginUrl, getAppOrigin } from '@/lib/domainConfig';
+import {
+  normalizeActivityRecord,
+  normalizeClientRecord,
+  normalizeCompanyRecord,
+  normalizeLeadRecord,
+  normalizeMeetingRecord,
+  normalizeProjectRecord,
+  normalizeTaskRecord,
+} from '@/lib/normalizers';
 
 interface RevRecoveryState {
   isInitialized: boolean;
@@ -401,14 +410,14 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
 
       set({
         isInitialized: true,
-        companies: filteredCompanies,
+        companies: filteredCompanies.map(normalizeCompanyRecord),
         contacts: data.contacts,
-        leads: data.leads,
-        clients: filteredClients,
+        leads: (data.leads || []).map(normalizeLeadRecord),
+        clients: filteredClients.map(normalizeClientRecord),
         clientPortalUsers: filteredPortalUsers,
-        projects: data.projects,
-        tasks: data.tasks,
-        meetings: data.meetings,
+        projects: (data.projects || []).map(normalizeProjectRecord),
+        tasks: (data.tasks || []).map(normalizeTaskRecord),
+        meetings: (data.meetings || []).map(normalizeMeetingRecord),
         proposals: data.proposals,
         contentItems: data.contentItems,
         integrations: data.integrations,
@@ -419,7 +428,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
             : m
         ),
         kpiTargets: data.kpiTargets,
-        activities: data.activities || [],
+        activities: (data.activities || []).map(normalizeActivityRecord),
         outreachSources: data.outreachSources || [],
         customModules: data.customModules || [],
         customRecords: data.customRecords || [],
@@ -441,12 +450,15 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
             if (!cloud?.success || get().isClientPortalMode) return;
             const mergeById = <T extends { id: string; updatedAt?: number }>(
               localArr: T[],
-              cloudArr: T[] | undefined
+              cloudArr: T[] | undefined,
+              normalizer?: (item: T) => T
             ): T[] => {
               if (!Array.isArray(cloudArr)) return localArr;
               const map = new Map<string, T>();
-              localArr.forEach((item) => map.set(item.id, item));
-              cloudArr.forEach((cloudItem) => {
+              localArr.forEach((item) => map.set(item.id, normalizer ? normalizer(item) : item));
+              cloudArr.forEach((rawItem) => {
+                if (!rawItem || !rawItem.id) return;
+                const cloudItem = normalizer ? normalizer(rawItem) : rawItem;
                 const existing = map.get(cloudItem.id);
                 if (!existing || (cloudItem.updatedAt || 0) >= (existing.updatedAt || 0)) {
                   map.set(cloudItem.id, cloudItem);
@@ -455,11 +467,11 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
               return Array.from(map.values());
             };
             set((state) => ({
-              clients: mergeById(state.clients, cloud.clients),
-              companies: mergeById(state.companies, cloud.companies),
-              meetings: mergeById(state.meetings, cloud.meetings),
-              leads: mergeById(state.leads, cloud.leads),
-              activities: mergeById(state.activities, cloud.activities),
+              clients: mergeById(state.clients, cloud.clients, normalizeClientRecord),
+              companies: mergeById(state.companies, cloud.companies, normalizeCompanyRecord),
+              meetings: mergeById(state.meetings, cloud.meetings, normalizeMeetingRecord),
+              leads: mergeById(state.leads, cloud.leads, normalizeLeadRecord),
+              activities: mergeById(state.activities, cloud.activities, normalizeActivityRecord),
               emailOutreachRecords: mergeById(
                 state.emailOutreachRecords,
                 cloud.emailOutreachRecords
@@ -553,17 +565,23 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         window.location?.pathname?.startsWith('/client-portal'));
 
     set((state) => {
+      const normalizedClient = client ? normalizeClientRecord(client) : null;
+      const normalizedCompany = company ? normalizeCompanyRecord(company) : null;
+
       let nextClients = state.clients;
-      if (client) {
+      if (normalizedClient) {
         if (shouldIsolateArrays) {
-          nextClients = [client];
+          nextClients = [normalizedClient];
         } else {
-          const idx = state.clients.findIndex((c) => c.id === client.id);
+          const idx = state.clients.findIndex((c) => c.id === normalizedClient.id);
           if (idx >= 0) {
             nextClients = [...state.clients];
-            nextClients[idx] = { ...state.clients[idx], ...client };
+            nextClients[idx] = normalizeClientRecord({
+              ...state.clients[idx],
+              ...normalizedClient,
+            });
           } else {
-            nextClients = [...state.clients, client];
+            nextClients = [...state.clients, normalizedClient];
           }
         }
       } else if (switchingClient && shouldIsolateArrays) {
@@ -571,16 +589,19 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       }
 
       let nextCompanies = state.companies;
-      if (company) {
+      if (normalizedCompany) {
         if (shouldIsolateArrays) {
-          nextCompanies = [company];
+          nextCompanies = [normalizedCompany];
         } else {
-          const idx = state.companies.findIndex((c) => c.id === company.id);
+          const idx = state.companies.findIndex((c) => c.id === normalizedCompany.id);
           if (idx >= 0) {
             nextCompanies = [...state.companies];
-            nextCompanies[idx] = { ...state.companies[idx], ...company };
+            nextCompanies[idx] = normalizeCompanyRecord({
+              ...state.companies[idx],
+              ...normalizedCompany,
+            });
           } else {
-            nextCompanies = [...state.companies, company];
+            nextCompanies = [...state.companies, normalizedCompany];
           }
         }
       } else if (switchingClient && shouldIsolateArrays) {
@@ -1388,7 +1409,8 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const client = get().clients.find((c) => c.id === clientId);
     if (!client) return;
 
-    const updatedChecklist = client.onboardingChecklist.map((item) =>
+    const checklist = Array.isArray(client.onboardingChecklist) ? client.onboardingChecklist : [];
+    const updatedChecklist = checklist.map((item) =>
       item.id === itemId
         ? { ...item, completed: !item.completed, completedAt: !item.completed ? Date.now() : undefined }
         : item
@@ -1402,7 +1424,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     if (!client) return;
 
     const updatedQ = {
-      ...client.discoveryQuestionnaire,
+      ...(client.discoveryQuestionnaire || {}),
       ...questionnaire,
     };
 
@@ -2188,7 +2210,8 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const task = get().tasks.find((t) => t.id === taskId);
     if (!task) return;
 
-    const updatedSubtasks = task.subtasks.map((st) =>
+    const subtasks = Array.isArray(task.subtasks) ? task.subtasks : [];
+    const updatedSubtasks = subtasks.map((st) =>
       st.id === subtaskId ? { ...st, completed: !st.completed } : st
     );
 
@@ -2322,7 +2345,8 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const meeting = get().meetings.find((m) => m.id === meetingId);
     if (!meeting) return null;
 
-    const actionItem = meeting.actionItems.find((ai) => ai.id === actionItemId);
+    const actionItems = Array.isArray(meeting.actionItems) ? meeting.actionItems : [];
+    const actionItem = actionItems.find((ai) => ai.id === actionItemId);
     if (!actionItem) return null;
 
     // Create real Task linked to this meeting
@@ -2340,7 +2364,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     });
 
     // Mark action item as converted
-    const updatedActionItems = meeting.actionItems.map((ai) =>
+    const updatedActionItems = actionItems.map((ai) =>
       ai.id === actionItemId ? { ...ai, convertedToTaskId: newTask.id } : ai
     );
     await get().updateMeeting(meetingId, { actionItems: updatedActionItems });

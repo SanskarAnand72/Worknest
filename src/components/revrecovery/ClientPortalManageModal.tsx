@@ -81,14 +81,22 @@ export const ClientPortalManageModal: React.FC<ClientPortalManageModalProps> = (
     sharedNotes: '',
   };
 
-  const [enabled, setEnabled] = useState(currentSettings.enabled);
-  const [allowedMetrics, setAllowedMetrics] = useState<string[]>(currentSettings.allowedMetrics);
-  const [allowedTabs, setAllowedTabs] = useState<string[]>(currentSettings.allowedTabs);
-  const [monthlyOutreach, setMonthlyOutreach] = useState(currentSettings.kpiTargets.monthlyOutreach || 500);
-  const [monthlyLeads, setMonthlyLeads] = useState(currentSettings.kpiTargets.monthlyLeads || 250);
-  const [monthlyQualified, setMonthlyQualified] = useState(currentSettings.kpiTargets.monthlyQualified || 30);
-  const [monthlyMeetings, setMonthlyMeetings] = useState(currentSettings.kpiTargets.monthlyMeetings || 15);
-  const [targetConversionRate, setTargetConversionRate] = useState(currentSettings.kpiTargets.targetConversionRate || 5.0);
+  const [enabled, setEnabled] = useState(currentSettings.enabled ?? true);
+  const [allowedMetrics, setAllowedMetrics] = useState<string[]>(
+    Array.isArray(currentSettings.allowedMetrics)
+      ? currentSettings.allowedMetrics
+      : ['leads', 'outreach', 'replies', 'qualified', 'meetings', 'conversions']
+  );
+  const [allowedTabs, setAllowedTabs] = useState<string[]>(
+    Array.isArray(currentSettings.allowedTabs)
+      ? currentSettings.allowedTabs
+      : ['overview', 'campaigns', 'meetings', 'projects', 'documents']
+  );
+  const [monthlyOutreach, setMonthlyOutreach] = useState(currentSettings.kpiTargets?.monthlyOutreach || 500);
+  const [monthlyLeads, setMonthlyLeads] = useState(currentSettings.kpiTargets?.monthlyLeads || 250);
+  const [monthlyQualified, setMonthlyQualified] = useState(currentSettings.kpiTargets?.monthlyQualified || 30);
+  const [monthlyMeetings, setMonthlyMeetings] = useState(currentSettings.kpiTargets?.monthlyMeetings || 15);
+  const [targetConversionRate, setTargetConversionRate] = useState(currentSettings.kpiTargets?.targetConversionRate || 5.0);
   const [sharedNotes, setSharedNotes] = useState(currentSettings.sharedNotes || '');
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
 
