@@ -3,177 +3,168 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { useRevRecoveryStore } from '@/stores/revrecoveryStore';
-import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { ClientPortalView } from '@/components/revrecovery/ClientPortalView';
-import { Loader2 } from 'lucide-react';
+import { Loader2, AlertCircle } from 'lucide-react';
+import Link from 'next/link';
 
 type PortalPageState =
-  | 'auth_initializing'
-  | 'auth_loading'
-  | 'dashboard_loading'
+  | 'verifying_session'
   | 'ready'
-  | 'access_denied';
+  | 'access_denied'
+  | 'quota_error';
 
 export default function ClientPortalDashboardPage() {
   const router = useRouter();
 
   const {
-    isInitialized: isRevInitialized,
-    init: initRevRecovery,
     portalClientId,
-    portalClientUser,
-    setPortalClientUser,
-    setIsClientPortalMode,
     hydrateClientPortalSession,
+    clearClientPortalSessionState,
   } = useRevRecoveryStore();
 
-  const {
-    isInitialized: isWorkspaceInitialized,
-    init: initWorkspace,
-  } = useWorkspaceStore();
-
-  const [pageState, setPageState] = useState<PortalPageState>('auth_initializing');
+  const [pageState, setPageState] = useState<PortalPageState>('verifying_session');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const sessionCheckDoneRef = useRef(false);
+  const verifiedOnceRef = useRef(false);
 
-  // Phase 1: Initialize local workspace & database
   useEffect(() => {
+    if (verifiedOnceRef.current) return;
+    verifiedOnceRef.current = true;
+
     let mounted = true;
-    const initialize = async () => {
+
+    const verifyServerSession = async () => {
+      if (typeof window === 'undefined') return;
+
+      // Separate direct-link handling cleanly from password-authenticated dashboard loading
+      const params = new URLSearchParams(window.location.search);
+      const token = params.get('token') || params.get('accessToken');
+      if (token) {
+        router.replace(`/client-portal/access?token=${encodeURIComponent(token)}`);
+        return;
+      }
+
       try {
-        await Promise.all([initWorkspace(), initRevRecovery()]);
-        if (mounted) {
-          setPageState('auth_loading');
+        // Never trust localStorage or IndexedDB. Always resolve identity & metrics from verified server session.
+        const res = await fetch('/api/client-portal/sync?force=true', {
+          cache: 'no-store',
+          credentials: 'include',
+        });
+
+        if (!mounted) return;
+
+        if (res.status === 401) {
+          clearClientPortalSessionState();
+          router.replace('/client-portal/login');
+          return;
         }
-      } catch (err) {
-        console.warn('Dashboard initialization warning:', err);
-        if (mounted) {
-          setPageState('auth_loading');
+
+        if (res.status === 403 || res.status === 404) {
+          const errData = await res.json().catch(() => ({}));
+          clearClientPortalSessionState();
+          setErrorMessage(
+            errData.error ||
+              'Access Denied: Your client portal session is revoked or inactive.'
+          );
+          setPageState('access_denied');
+          return;
         }
+
+        if (res.status === 429) {
+          const errData = await res.json().catch(() => ({}));
+          if (useRevRecoveryStore.getState().portalClientId) {
+            setPageState('ready');
+          } else {
+            setErrorMessage(
+              errData.error ||
+                'Firebase database quota is temporarily exhausted. Please retry in a few minutes.'
+            );
+            setPageState('quota_error');
+          }
+          return;
+        }
+
+        const data = await res.json();
+        if (!res.ok || !data.success || !data.clientId || !data.client) {
+          clearClientPortalSessionState();
+          router.replace('/client-portal/login');
+          return;
+        }
+
+        hydrateClientPortalSession({
+          clientId: data.clientId,
+          user: data.user,
+          client: data.client,
+          company: data.company,
+          isolated: true,
+        });
+
+        useRevRecoveryStore.setState({
+          isInitialized: true,
+          meetings: Array.isArray(data.meetings) ? data.meetings : [],
+          leads: Array.isArray(data.leads) ? data.leads : [],
+          activities: Array.isArray(data.activities) ? data.activities : [],
+          emailOutreachRecords: Array.isArray(data.emailOutreachRecords)
+            ? data.emailOutreachRecords
+            : [],
+        });
+
+        setPageState('ready');
+      } catch (err: any) {
+        if (!mounted) return;
+        console.error('Portal session verification error:', err);
+        setErrorMessage(
+          err?.message || 'Unable to verify your client portal session with the server.'
+        );
+        setPageState('access_denied');
       }
     };
-    initialize();
+
+    verifyServerSession();
+
     return () => {
       mounted = false;
     };
-  }, [initWorkspace, initRevRecovery]);
+  }, [router, hydrateClientPortalSession, clearClientPortalSessionState]);
 
-  // Phase 2: Verify authenticated session once stores are initialized
-  useEffect(() => {
-    if (pageState !== 'auth_loading' || !isRevInitialized || sessionCheckDoneRef.current) {
-      return;
-    }
-    sessionCheckDoneRef.current = true;
-
-    // Direct Access Link Token Evaluation
-    const checkDirectLinkToken = async () => {
-      if (typeof window === 'undefined') return false;
-      const params = new URLSearchParams(window.location.search);
-      const token = params.get('token') || params.get('accessToken');
-      if (!token) return false;
-
-      try {
-        const res = await fetch('/api/client-portal/direct-access', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token }),
-        });
-        const data = await res.json();
-        if (data.success && data.clientId && data.client && data.company) {
-          const sessionPayload = {
-            clientId: data.clientId,
-            client: data.client,
-            company: data.company,
-            user: data.user,
-            timestamp: Date.now(),
-          };
-          localStorage.setItem('revrecovery_portal_session', JSON.stringify(sessionPayload));
-          hydrateClientPortalSession(sessionPayload);
-          // Clean URL query parameters to protect token from history or copy-paste leakage
-          if (window.history && window.history.replaceState) {
-            window.history.replaceState({}, '', window.location.pathname);
-          }
-          setPageState('ready');
-          return true;
-        } else {
-          setPageState('access_denied');
-          setErrorMessage(data.error || 'Access Denied: Invalid private access link.');
-          return true;
-        }
-      } catch (err) {
-        setPageState('access_denied');
-        setErrorMessage('Connection error validating private access link. Please try again.');
-        return true;
-      }
-    };
-
-    checkDirectLinkToken().then((handled) => {
-      if (handled) return;
-
-      let restored = false;
-      if (typeof window !== 'undefined') {
-        try {
-          const raw = localStorage.getItem('revrecovery_portal_session');
-          if (raw) {
-            const session = JSON.parse(raw);
-            if (session?.clientId && session?.user) {
-              if (session.user.status === 'revoked') {
-                localStorage.removeItem('revrecovery_portal_session');
-                setPageState('access_denied');
-                setErrorMessage('Access Revoked: Portal access has been revoked by your account administrator.');
-                setTimeout(() => router.push('/client-portal/login'), 2000);
-                return;
-              }
-              hydrateClientPortalSession(session);
-              restored = true;
-              setPageState('ready');
-              return;
-            }
-          }
-        } catch (e) {
-          console.warn('Notice reading local session:', e);
-        }
-      }
-
-      if (portalClientId || portalClientUser) {
-        if (portalClientUser?.status === 'revoked') {
-          setPageState('access_denied');
-          setErrorMessage('Access Revoked: Portal access has been revoked by your account administrator.');
-          setTimeout(() => router.push('/client-portal/login'), 2000);
-          return;
-        }
-        setPageState('ready');
-      } else if (!restored) {
-        router.push('/client-portal/login');
-      }
-    });
-  }, [pageState, isRevInitialized, portalClientId, portalClientUser, router, hydrateClientPortalSession]);
-
-  if (pageState === 'auth_initializing' || pageState === 'auth_loading' || !isRevInitialized || !isWorkspaceInitialized) {
+  if (pageState === 'verifying_session') {
     return (
       <div className="flex items-center justify-center h-screen w-screen bg-background">
         <div className="flex flex-col items-center gap-3">
           <Loader2 className="w-6 h-6 animate-spin text-sky-500" />
           <span className="text-xs text-muted-foreground font-mono">
-            Loading Client Portal Dashboard...
+            Verifying Client Portal Session...
           </span>
         </div>
       </div>
     );
   }
 
-  if (pageState === 'access_denied') {
+  if (pageState === 'access_denied' || pageState === 'quota_error') {
     return (
-      <div className="flex items-center justify-center h-screen w-screen bg-background">
-        <div className="max-w-md p-6 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-500 text-center space-y-2">
-          <p className="font-semibold text-sm">{errorMessage || 'Access Denied'}</p>
-          <p className="text-xs text-muted-foreground">Redirecting to login...</p>
+      <div className="flex items-center justify-center h-screen w-screen bg-background p-4">
+        <div className="max-w-md w-full p-6 rounded-2xl bg-card border border-border shadow-lg text-center space-y-4">
+          <div className="w-10 h-10 rounded-full bg-rose-500/10 text-rose-500 flex items-center justify-center mx-auto">
+            <AlertCircle className="w-5 h-5" />
+          </div>
+          <p className="font-semibold text-sm text-foreground">
+            {pageState === 'quota_error' ? 'Temporary Service Limit' : 'Access Denied'}
+          </p>
+          <p className="text-xs text-muted-foreground">{errorMessage}</p>
+          <div className="pt-2">
+            <Link
+              href="/client-portal/login"
+              onClick={() => clearClientPortalSessionState()}
+              className="inline-flex items-center justify-center px-4 py-2 rounded-lg bg-foreground text-background text-xs font-semibold hover:opacity-90 transition-opacity"
+            >
+              Return to Client Login
+            </Link>
+          </div>
         </div>
       </div>
     );
   }
 
-  if (!portalClientId && !portalClientUser && typeof window !== 'undefined' && !localStorage.getItem('revrecovery_portal_session')) {
+  if (!portalClientId) {
     return (
       <div className="flex items-center justify-center h-screen w-screen bg-background text-xs text-muted-foreground font-mono">
         Redirecting to client login...

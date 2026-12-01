@@ -3,14 +3,13 @@
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useRevRecoveryStore } from '@/stores/revrecoveryStore';
-import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { Loader2, AlertCircle, ArrowLeft } from 'lucide-react';
 import Link from 'next/link';
 
 export default function ClientPortalAccessPage() {
   const router = useRouter();
-  const { init: initRevRecovery, hydrateClientPortalSession } = useRevRecoveryStore();
-  const { init: initWorkspace } = useWorkspaceStore();
+  const { clearClientPortalSessionState, hydrateClientPortalSession } =
+    useRevRecoveryStore();
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -20,9 +19,9 @@ export default function ClientPortalAccessPage() {
 
     const authenticateDirectLink = async () => {
       try {
-        await Promise.all([initWorkspace(), initRevRecovery()]);
-
         if (typeof window === 'undefined') return;
+        clearClientPortalSessionState();
+
         const params = new URLSearchParams(window.location.search);
         const token = params.get('token') || params.get('accessToken');
 
@@ -37,31 +36,34 @@ export default function ClientPortalAccessPage() {
         const res = await fetch('/api/client-portal/direct-access', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
           body: JSON.stringify({ token }),
         });
 
         const data = await res.json();
 
         if (active) {
-          if (data.success && data.clientId && data.client && data.company) {
-            const sessionPayload = {
+          if (res.ok && data.success && data.clientId && data.client) {
+            hydrateClientPortalSession({
               clientId: data.clientId,
               client: data.client,
               company: data.company,
               user: data.user,
-              timestamp: Date.now(),
-            };
-            localStorage.setItem('revrecovery_portal_session', JSON.stringify(sessionPayload));
-            hydrateClientPortalSession(sessionPayload);
+              isolated: true,
+            });
             router.replace('/client-portal/dashboard');
           } else {
-            setError(data.error || 'Access Denied: Invalid private access link.');
+            setError(
+              data.error || 'Access Denied: Invalid private access link.'
+            );
             setLoading(false);
           }
         }
       } catch (err: any) {
         if (active) {
-          setError(err.message || 'Connection error validating private access link.');
+          setError(
+            err?.message || 'Connection error validating private access link.'
+          );
           setLoading(false);
         }
       }
@@ -72,7 +74,7 @@ export default function ClientPortalAccessPage() {
     return () => {
       active = false;
     };
-  }, [router, initWorkspace, initRevRecovery, hydrateClientPortalSession]);
+  }, [router, clearClientPortalSessionState, hydrateClientPortalSession]);
 
   if (loading) {
     return (

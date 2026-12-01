@@ -60,6 +60,7 @@ export const ClientPortalView: React.FC = () => {
     setPortalDateFilter,
     getClientPortalData,
     setActiveModule,
+    clearClientPortalSessionState,
     fetchClientPortalDataFromCloud,
     teamMembers,
     addMeeting,
@@ -84,60 +85,41 @@ export const ClientPortalView: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedLeadStage, setSelectedLeadStage] = useState<string>('all');
 
-  // Session fallback for client users on mobile or fresh sessions
-  const sessionData = useMemo(() => {
-    if (typeof window !== 'undefined') {
-      try {
-        const raw = localStorage.getItem('revrecovery_portal_session');
-        if (raw) return JSON.parse(raw);
-      } catch (e) {}
-    }
-    return null;
-  }, []);
-
-  // Determine current active client organization
-  // For authenticated client users, portalClientUser.clientId is strictly authoritative.
-  // For internal team preview mode, portalClientId is used. Cross-client fallback is forbidden.
+  // Determine current active client organization strictly from verified store session
   const activeClientId =
     portalClientUser?.clientId ||
     portalClientId ||
-    sessionData?.clientId ||
-    sessionData?.user?.clientId ||
     '';
 
   // Real-Time Background Synchronization:
-  // 1. Fetch on mount immediately from Cloud Firestore
-  // 2. Poll every 60 seconds in background when tab is visible (strictly within Firebase Spark quota)
-  // 3. Auto-sync on window focus or document visibility change with minimum 30-second debounce
+  // 1. Poll every 60 seconds when tab is visible using conditional `since` parameter
+  // 2. Auto-sync on window focus / visibility change (30-second debounce)
   const isSyncInFlightRef = React.useRef(false);
   const lastSyncTimeRef = React.useRef(0);
 
   useEffect(() => {
     if (!activeClientId) return;
 
-    const clientEmail = portalClientUser?.email || sessionData?.user?.email || '';
-
     const syncLatestFromCloud = async () => {
       if (isSyncInFlightRef.current) return;
       isSyncInFlightRef.current = true;
       lastSyncTimeRef.current = Date.now();
       try {
-        const syncResult = await fetchClientPortalDataFromCloud(activeClientId, clientEmail);
-        if (syncResult && syncResult.user?.status === 'revoked') {
+        const syncResult = await fetchClientPortalDataFromCloud(activeClientId);
+        if (syncResult?.revoked || syncResult?.unauthorized || syncResult?.user?.status === 'revoked') {
+          clearClientPortalSessionState();
           if (typeof window !== 'undefined') {
-            localStorage.removeItem('revrecovery_portal_session');
             window.location.href = '/client-portal/login';
           }
+        } else if (syncResult?.quotaExceeded) {
+          setSyncNotice('Database quota temporarily busy. Showing last verified metrics.');
         }
-      } catch (err) {
-        // silent background sync failure handling
+      } catch {
+        // Silent background sync error handling (never wipes displayed state)
       } finally {
         isSyncInFlightRef.current = false;
       }
     };
-
-    // Initial mount sync
-    syncLatestFromCloud();
 
     // 60-second polling interval when tab is visible
     const intervalId = setInterval(() => {
@@ -177,7 +159,7 @@ export const ClientPortalView: React.FC = () => {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
     };
-  }, [activeClientId, portalClientUser?.email, sessionData?.user?.email, fetchClientPortalDataFromCloud]);
+  }, [activeClientId, fetchClientPortalDataFromCloud, clearClientPortalSessionState]);
 
   const portalData = useMemo(() => {
     if (!activeClientId) return null;
@@ -187,16 +169,14 @@ export const ClientPortalView: React.FC = () => {
   const client =
     clients.find((c) => c.id === activeClientId) ||
     (portalData?.client && portalData.client.id === activeClientId ? portalData.client : null) ||
-    (sessionData?.client && sessionData.client.id === activeClientId ? sessionData.client : null) ||
     null;
   const company =
     (client?.companyId ? companies.find((comp) => comp.id === client.companyId) : null) ||
     (portalData?.company && client && portalData?.client?.id === client.id ? portalData.company : null) ||
-    (sessionData?.company && client && sessionData?.client?.id === client.id ? sessionData.company : null) ||
     (client
       ? {
           id: client.companyId || `comp-${client.id}`,
-          name: portalClientUser?.clientName || (client.id === sessionData?.client?.id ? sessionData?.user?.clientName : undefined) || 'Client Organization',
+          name: portalClientUser?.clientName || 'Client Organization',
           website: '',
           linkedinUrl: '',
           industry: 'Technology',
@@ -323,13 +303,16 @@ export const ClientPortalView: React.FC = () => {
     setActiveModule('clients');
   };
 
-  const handleSignOut = () => {
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem('revrecovery_portal_session');
-    }
-    setPortalClientUser(null);
-    setPortalClientId(null);
-    setIsClientPortalMode(false);
+  const handleSignOut = async () => {
+    clearClientPortalSessionState();
+    try {
+      await fetch('/api/client-portal/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ action: 'logout' }),
+      });
+    } catch {}
     if (typeof window !== 'undefined') {
       window.location.href = '/client-portal/login';
     }
@@ -383,14 +366,22 @@ export const ClientPortalView: React.FC = () => {
     setIsSyncing(true);
     setSyncNotice('Syncing with Cloud Firestore...');
     try {
-      const email = portalClientUser?.email || sessionData?.user?.email || '';
-      const result = await fetchClientPortalDataFromCloud(activeClientId, email);
-      if (result && result.success) {
+      const result = await fetchClientPortalDataFromCloud(activeClientId, { force: true });
+      if (result?.revoked || result?.unauthorized) {
+        clearClientPortalSessionState();
+        if (typeof window !== 'undefined') {
+          window.location.href = '/client-portal/login';
+        }
+        return;
+      }
+      if (result?.quotaExceeded) {
+        setSyncNotice('Firebase quota busy — showing last verified data');
+      } else if (result && result.success) {
         setSyncNotice('Synced with Cloud Firestore');
       } else {
         setSyncNotice('Data is up to date');
       }
-    } catch (e) {
+    } catch {
       setSyncNotice('Sync failed');
     } finally {
       setIsSyncing(false);

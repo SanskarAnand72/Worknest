@@ -53,7 +53,6 @@ import {
   ClientRole,
   getClientPortalAccessStatus,
 } from '@/types/revrecovery';
-import { hashPortalPassword } from '@/lib/invitationRegistry';
 import { getClientPortalLoginUrl, sanitizePortalUrl } from '@/lib/domainConfig';
 import { EditClientModal } from './EditClientModal';
 import { DeleteClientModal } from './DeleteClientModal';
@@ -221,23 +220,9 @@ export const ClientsView: React.FC = () => {
       setMetricsSuccess(null);
       setPortalActionError(null);
       setPortalActionSuccess(null);
+      setLastCreatedCredentials(null);
     }
   }, [activeClient?.id, activeClient?.contactEmail, activeContact?.email, activeTab]);
-
-  // Synchronize client records and invitations with server registry for cloud access
-  useEffect(() => {
-    if (clients.length > 0 || clientPortalUsers.length > 0) {
-      fetch('/api/client-portal/invitation', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          clients,
-          companies,
-          portalUsers: clientPortalUsers,
-        }),
-      }).catch((err) => console.warn('Registry background sync notice:', err));
-    }
-  }, [clients.length, clientPortalUsers.length]);
 
   const handleOpenQuestionnaire = (client: Client) => {
     setQForm(
@@ -439,9 +424,7 @@ export const ClientsView: React.FC = () => {
     setPortalActionSuccess(null);
 
     try {
-      const passwordHash = hashPortalPassword(portalPassword);
-
-      // Call server API to set client password and activate access
+      // Call server API to set client password and activate access in Firebase Auth + Firestore
       const res = await fetch('/api/client-portal/create-access', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -450,7 +433,6 @@ export const ClientsView: React.FC = () => {
           clientId: activeClient.id,
           password: portalPassword,
           confirmPassword: portalConfirmPassword,
-          previousPassword: lastCreatedCredentials?.clientId === activeClient.id ? lastCreatedCredentials.password : undefined,
           name: activeCompany?.name || 'Client Representative',
           client: activeClient,
           company: activeCompany,
@@ -462,21 +444,24 @@ export const ClientsView: React.FC = () => {
         throw new Error(data.error || 'Failed to save client access password.');
       }
 
-      await updateClient(activeClient.id, {
-        portalAccessStatus: 'Active',
-        portalPasswordHash: passwordHash,
-        portalSettings: {
-          ...(activeClient.portalSettings || {
+      // create-access has already persisted the client in Firestore; update local Admin state cleanly
+      await updateClient(
+        activeClient.id,
+        {
+          portalAccessStatus: 'Active',
+          portalSettings: {
+            ...(activeClient.portalSettings || {
+              enabled: true,
+              allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
+              allowedTabs: ['overview', 'campaigns', 'meetings'],
+              kpiTargets: {},
+              sharedDocIds: [],
+            }),
             enabled: true,
-            allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
-            allowedTabs: ['overview', 'campaigns', 'meetings'],
-            kpiTargets: {},
-            sharedDocIds: [],
-          }),
-          portalPasswordHash: passwordHash,
-          enabled: true,
+          },
         },
-      });
+        true
+      );
 
       const portalUrl =
         sanitizePortalUrl(data.portalUrl) ||
@@ -537,29 +522,29 @@ export const ClientsView: React.FC = () => {
         throw new Error(data.error || 'Failed to reset client password.');
       }
 
-      const passwordHash = hashPortalPassword(resetNewPassword);
       if (resetModalUser) {
         await updateClientPortalUser(resetModalUser.id, {
-          portalPasswordHash: passwordHash,
           status: 'active',
         });
       }
 
-      await updateClient(activeClient.id, {
-        portalAccessStatus: 'Active',
-        portalPasswordHash: passwordHash,
-        portalSettings: {
-          ...(activeClient.portalSettings || {
+      await updateClient(
+        activeClient.id,
+        {
+          portalAccessStatus: 'Active',
+          portalSettings: {
+            ...(activeClient.portalSettings || {
+              enabled: true,
+              allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
+              allowedTabs: ['overview', 'campaigns', 'meetings'],
+              kpiTargets: {},
+              sharedDocIds: [],
+            }),
             enabled: true,
-            allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
-            allowedTabs: ['overview', 'campaigns', 'meetings'],
-            kpiTargets: {},
-            sharedDocIds: [],
-          }),
-          portalPasswordHash: passwordHash,
-          enabled: true,
+          },
         },
-      });
+        true
+      );
 
       const portalUrl =
         sanitizePortalUrl(data.portalUrl) ||
@@ -1641,7 +1626,7 @@ Please sign in at the URL above using your Client ID and Password.`;
                       <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          onClick={() => handleCopyLoginLink(portalInviteEmail || activeClient.contactEmail)}
+                          onClick={() => handleCopyLoginLink(activeClient.id)}
                           className="px-2.5 py-1 rounded-md border border-emerald-500/30 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 text-xs font-semibold flex items-center gap-1 transition-colors"
                         >
                           {copiedLoginLink ? (
@@ -2219,7 +2204,7 @@ Please sign in at the URL above using your Client ID and Password.`;
                                 {/* 1. Copy Login Link */}
                                 <button
                                   type="button"
-                                  onClick={() => handleCopyLoginLink(user.email)}
+                                  onClick={() => handleCopyLoginLink(user.clientId || activeClient.id)}
                                   className="px-2.5 py-1 rounded-md border border-border bg-card hover:bg-muted text-[11px] font-medium text-foreground transition-colors flex items-center gap-1"
                                   title="Copy direct login link"
                                 >

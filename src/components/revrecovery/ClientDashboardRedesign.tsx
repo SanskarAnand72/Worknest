@@ -96,6 +96,7 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
   const [reschedulingMeeting, setReschedulingMeeting] = useState<Meeting | null>(null);
   const [deleteConfirmMeeting, setDeleteConfirmMeeting] = useState<Meeting | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // Operational metrics
   const op = client?.operationalMetrics || ({} as Partial<ClientOperationalMetrics>);
@@ -109,11 +110,11 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
   const weekAgoMs = Date.now() - 7 * 86400000;
   const monthAgoMs = Date.now() - 30 * 86400000;
 
-  // Filtered Meetings for this client
+  // Filtered Meetings strictly scoped to this Client ID
   const clientMeetings = useMemo(() => {
+    if (!clientId) return [];
     return meetings.filter((m) => {
-      if (clientId && m.relatedClientId && m.relatedClientId !== clientId) return false;
-      if (company?.id && m.relatedCompanyId && m.relatedCompanyId !== company.id) return false;
+      if (m.relatedClientId !== clientId) return false;
 
       const mTime = m.date ? new Date(m.date).getTime() : m.createdAt;
       if (dateRange === 'today') return m.date === todayStr;
@@ -125,16 +126,13 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
       }
       return true;
     }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [meetings, clientId, company?.id, dateRange, customRange, todayStr, yesterdayStr, weekAgoMs, monthAgoMs]);
+  }, [meetings, clientId, dateRange, customRange, todayStr, yesterdayStr, weekAgoMs, monthAgoMs]);
 
-  // Filtered Leads / Deals for this client
+  // Filtered Leads / Deals strictly scoped to this Client ID
   const clientLeads = useMemo(() => {
-    return leads.filter((l) => {
-      if (clientId && l.clientId && l.clientId !== clientId) return false;
-      if (company?.id && l.companyId && l.companyId !== company.id) return false;
-      return true;
-    });
-  }, [leads, clientId, company?.id]);
+    if (!clientId) return [];
+    return leads.filter((l) => l.clientId === clientId);
+  }, [leads, clientId]);
 
   // =========================================================================
   // METRICS COMPUTATIONS (WITHOUT DOUBLE COUNTING)
@@ -263,6 +261,7 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
 
   const handleOpenUpdateModal = () => {
     if (isClientUser) return;
+    setSaveError(null);
     setUpdateForm({
       campaignStatus: op.campaignStatus || 'Active',
       reportingPeriod: op.reportingPeriod || 'Current Period',
@@ -298,8 +297,9 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
     e.preventDefault();
     if (isClientUser || !clientId) return;
     setIsSaving(true);
+    setSaveError(null);
     try {
-      // Calculate derived totals to store in operational metrics
+      // Calculate derived totals explicitly (allow legitimate updates setting metrics to 0)
       const calculatedContactsReached = updateForm.linkedinProspectsMessaged + updateForm.emailProspectsContacted;
       const calculatedTotalReplies = updateForm.linkedinRepliesReceived + updateForm.emailRepliesReceived;
       const calculatedPositiveReplies = updateForm.linkedinPositiveReplies + updateForm.emailPositiveReplies;
@@ -310,10 +310,10 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
         reportingPeriod: updateForm.reportingPeriod,
         historicalDate: updateForm.historicalDate,
         // Combined auto-calculated totals
-        contactsReached: calculatedContactsReached || op.contactsReached,
-        totalReplies: calculatedTotalReplies || op.totalReplies,
-        positiveReplies: calculatedPositiveReplies || op.positiveReplies,
-        meetingsBooked: calculatedMeetingsBooked || op.meetingsBooked,
+        contactsReached: calculatedContactsReached,
+        totalReplies: calculatedTotalReplies,
+        positiveReplies: calculatedPositiveReplies,
+        meetingsBooked: calculatedMeetingsBooked,
         dealsClosed: updateForm.dealsClosed,
         // Dedicated LinkedIn numbers
         linkedinConnectionRequestsSent: updateForm.linkedinConnectionRequestsSent,
@@ -345,6 +345,11 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
       setIsUpdateModalOpen(false);
     } catch (err) {
       console.error('Error updating dashboard metrics:', err);
+      setSaveError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to persist dashboard metrics to Firebase Cloud Firestore.'
+      );
     } finally {
       setIsSaving(false);
     }
@@ -1111,6 +1116,11 @@ export const ClientDashboardRedesign: React.FC<ClientDashboardRedesignProps> = (
             </div>
 
             <form onSubmit={handleSaveUpdateForm} className="space-y-6">
+              {saveError && (
+                <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-medium">
+                  {saveError}
+                </div>
+              )}
               {/* Campaign Status & Reporting Date */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/60 dark:border-slate-700/60 text-xs">
                 <div>

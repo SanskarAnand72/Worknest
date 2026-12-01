@@ -1,43 +1,32 @@
-import { Client, Company, LeadDeal, Meeting, LeadActivity, EmailOutreachStatsRecord, ClientPortalUser, ClientDirectAccessLink } from '@/types/revrecovery';
-import seedAuthStore from '@/data/client_auth_store.json';
+import {
+  Client,
+  Company,
+  LeadDeal,
+  Meeting,
+  LeadActivity,
+  EmailOutreachStatsRecord,
+  ClientPortalUser,
+  ClientDirectAccessLink,
+} from '@/types/revrecovery';
+import {
+  getAdminFirestore,
+  isEmulatorEnvironment,
+  isFirebaseAdminConfigured,
+  getFirebaseProjectId,
+} from './firebaseAdmin';
 
-// Safe server-side Node module accessor (prevents webpack browser bundling errors)
-function getNodeFs() {
-  if (typeof window === 'undefined') {
-    try {
-      return require('fs');
-    } catch {
-      return null;
-    }
+const FIREBASE_API_KEY = process.env.NEXT_PUBLIC_FIREBASE_API_KEY || '';
+
+function getFirestoreRestBase(): string {
+  const projectId = getFirebaseProjectId();
+  if (process.env.FIRESTORE_EMULATOR_HOST) {
+    return `http://${process.env.FIRESTORE_EMULATOR_HOST}/v1/projects/${projectId}/databases/(default)/documents`;
   }
-  return null;
+  return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents`;
 }
-
-function getNodePath() {
-  if (typeof window === 'undefined') {
-    try {
-      return require('path');
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-const FIREBASE_API_KEY =
-  process.env.NEXT_PUBLIC_FIREBASE_API_KEY || 'AIzaSyBUd4q19huYhVmL0lKXWIJuLmB0j1TzEGM';
-const FIREBASE_PROJECT_ID =
-  process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || 'notion-f316c';
-const SYSTEM_ADMIN_EMAIL = 'system.admin@notion-f316c.internal';
-const SYSTEM_ADMIN_PASS = 'WorknestCloudSync2026!';
-
-let cachedToken: string | null = null;
-let tokenExpiresAt = 0;
 
 // ============================================================================
-// RESILIENT SERVER-SIDE PERSISTENT AUTH STORE
-// Ensures clients and authorization mappings survive server restarts, Vercel
-// cold starts, and Cloud Firestore quota limits (e.g. 429 RESOURCE_EXHAUSTED).
+// IN-MEMORY VITEST DOUBLE (ONLY active in offline unit tests, NEVER in prod)
 // ============================================================================
 export interface PersistentAuthStore {
   users: Record<string, ClientPortalUser>;
@@ -47,133 +36,31 @@ export interface PersistentAuthStore {
   directLinks: Record<string, ClientDirectAccessLink>;
 }
 
-let memoryStoreCache: PersistentAuthStore | null = null;
+let vitestOnlyMemoryStore: PersistentAuthStore | null = null;
 
-function getPersistentFilePath(): string {
-  const p = getNodePath();
-  if (p && typeof process !== 'undefined' && process.cwd) {
-    return p.join(process.cwd(), 'src', 'data', 'client_auth_store.json');
-  }
-  return '/tmp/client_auth_store.json';
-}
-
-function getTmpFilePath(): string {
-  try {
-    const osMod = typeof window === 'undefined' ? require('os') : null;
-    const p = getNodePath();
-    if (osMod && p && osMod.tmpdir) {
-      return p.join(osMod.tmpdir(), 'client_auth_store.json');
-    }
-  } catch (e) { }
-  return '/tmp/client_auth_store.json';
+function isOfflineVitestMode(): boolean {
+  return Boolean(process.env.VITEST && !isEmulatorEnvironment() && process.env.RUN_LIVE_FIREBASE_TESTS !== 'true');
 }
 
 export function loadPersistentStore(): PersistentAuthStore {
-  if (memoryStoreCache) return memoryStoreCache;
-  let data: PersistentAuthStore = {
-    users: { ...((seedAuthStore as any)?.users || {}) },
-    clients: { ...((seedAuthStore as any)?.clients || {}) },
-    companies: { ...((seedAuthStore as any)?.companies || {}) },
-    mappings: { ...((seedAuthStore as any)?.mappings || {}) },
-    directLinks: { ...((seedAuthStore as any)?.directLinks || {}) },
-  };
-
-  try {
-    const fsMod = getNodeFs();
-    if (fsMod) {
-      const persistentPath = getPersistentFilePath();
-      const tmpPath = getTmpFilePath();
-
-      if (fsMod.existsSync(persistentPath)) {
-        try {
-          const raw = fsMod.readFileSync(persistentPath, 'utf8');
-          const parsed = JSON.parse(raw);
-          data = {
-            users: { ...data.users, ...(parsed.users || {}) },
-            clients: { ...data.clients, ...(parsed.clients || {}) },
-            companies: { ...data.companies, ...(parsed.companies || {}) },
-            mappings: { ...data.mappings, ...(parsed.mappings || {}) },
-            directLinks: { ...data.directLinks, ...(parsed.directLinks || {}) },
-          };
-        } catch (e) {}
-      }
-
-      if (fsMod.existsSync(tmpPath)) {
-        try {
-          const raw = fsMod.readFileSync(tmpPath, 'utf8');
-          const parsed = JSON.parse(raw);
-          data = {
-            users: { ...data.users, ...(parsed.users || {}) },
-            clients: { ...data.clients, ...(parsed.clients || {}) },
-            companies: { ...data.companies, ...(parsed.companies || {}) },
-            mappings: { ...data.mappings, ...(parsed.mappings || {}) },
-            directLinks: { ...data.directLinks, ...(parsed.directLinks || {}) },
-          };
-        } catch (e) {}
-      } else if (fsMod.existsSync('/tmp/client_auth_store.json')) {
-        try {
-          const raw = fsMod.readFileSync('/tmp/client_auth_store.json', 'utf8');
-          const parsed = JSON.parse(raw);
-          data = {
-            users: { ...data.users, ...(parsed.users || {}) },
-            clients: { ...data.clients, ...(parsed.clients || {}) },
-            companies: { ...data.companies, ...(parsed.companies || {}) },
-            mappings: { ...data.mappings, ...(parsed.mappings || {}) },
-            directLinks: { ...data.directLinks, ...(parsed.directLinks || {}) },
-          };
-        } catch (e) {}
-      }
-    }
-  } catch (err) {
-    console.warn('Notice reading persistent auth store:', err);
+  // Production NEVER reads local JSON files or server memory as a database.
+  if (!process.env.VITEST) {
+    return { users: {}, clients: {}, companies: {}, mappings: {}, directLinks: {} };
   }
-
-  memoryStoreCache = data;
-  return memoryStoreCache;
+  if (!vitestOnlyMemoryStore) {
+    vitestOnlyMemoryStore = { users: {}, clients: {}, companies: {}, mappings: {}, directLinks: {} };
+  }
+  return vitestOnlyMemoryStore;
 }
 
 export function savePersistentStore(store: PersistentAuthStore): void {
-  if (!store) return;
-  memoryStoreCache = store;
-
-  // In Vitest unit testing, maintain in-memory only to prevent cross-test state pollution
-  if (process.env.VITEST) return;
-
-  try {
-    const fsMod = getNodeFs();
-    const pMod = getNodePath();
-    if (fsMod) {
-      const json = JSON.stringify(store, null, 2);
-      const tmpPath = getTmpFilePath();
-
-      // Write to OS temp dir (writable in Vercel serverless / Linux / Windows)
-      try {
-        fsMod.writeFileSync(tmpPath, json, 'utf8');
-      } catch (tmpErr) { }
-
-      if (tmpPath !== '/tmp/client_auth_store.json') {
-        try {
-          fsMod.writeFileSync('/tmp/client_auth_store.json', json, 'utf8');
-        } catch (e) { }
-      }
-
-      // Attempt write to project src/data
-      try {
-        const persistentPath = getPersistentFilePath();
-        const dir = pMod ? pMod.dirname(persistentPath) : persistentPath.substring(0, Math.max(persistentPath.lastIndexOf('/'), persistentPath.lastIndexOf('\\')));
-        if (!fsMod.existsSync(dir)) fsMod.mkdirSync(dir, { recursive: true });
-        fsMod.writeFileSync(persistentPath, json, 'utf8');
-      } catch (fileErr) { }
-    }
-  } catch (err) {
-    console.warn('Notice writing persistent auth store:', err);
-  }
+  if (!process.env.VITEST || !store) return;
+  vitestOnlyMemoryStore = store;
 }
 
-
-/**
- * Serializes standard JS value into Firestore REST API Value representation
- */
+// ============================================================================
+// FIRESTORE VALUE SERIALIZERS (for authenticated REST fallback)
+// ============================================================================
 export function valToFirestore(val: any): any {
   if (val === null || val === undefined) return { nullValue: null };
   if (typeof val === 'boolean') return { booleanValue: val };
@@ -197,9 +84,6 @@ export function valToFirestore(val: any): any {
   return { stringValue: String(val) };
 }
 
-/**
- * Deserializes Firestore REST API Value representation back to standard JS value
- */
 export function firestoreToVal(field: any): any {
   if (!field) return null;
   if ('stringValue' in field) return field.stringValue;
@@ -237,485 +121,666 @@ export function objToDocumentFields(obj: Record<string, any>): Record<string, an
   return fields;
 }
 
-// Circuit breaker to protect Firebase Firestore quota from infinite retry storms or 429 errors
+function stripUndefinedDeep<T>(obj: T): T {
+  if (Array.isArray(obj)) {
+    return obj.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (obj && typeof obj === 'object') {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return obj;
+}
+
+// ============================================================================
+// CIRCUIT BREAKER & ERROR CLASSIFICATION (NO GLOBAL RACE)
+// ============================================================================
 let firestoreQuotaCircuitBreakerUntil = 0;
-let lastFirestoreErrorCode: number | null = null;
-let lastFirestoreErrorMessage: string | null = null;
 
 export function isFirestoreQuotaThrottled(): boolean {
   return Date.now() < firestoreQuotaCircuitBreakerUntil;
 }
 
 export function recordFirestoreQuotaExceeded(status = 429, message = 'RESOURCE_EXHAUSTED'): void {
-  // Back off Firestore REST requests for 60 seconds
   firestoreQuotaCircuitBreakerUntil = Date.now() + 60_000;
-  lastFirestoreErrorCode = status;
-  lastFirestoreErrorMessage = message;
-  console.warn('[Firestore] Quota limit detected. Activating 60-second circuit breaker. Serving from persistent store.');
+  console.warn(`[Firestore] Quota limit detected (${status}): ${message}. Backing off for 60s.`);
 }
 
-export function getLastFirestoreError(): { code: number | null; message: string | null } {
-  return { code: lastFirestoreErrorCode, message: lastFirestoreErrorMessage };
+export function clearFirestoreQuotaCircuitBreaker(): void {
+  firestoreQuotaCircuitBreakerUntil = 0;
 }
 
-/**
- * Gets a valid Firebase Auth ID Token for Cloud Firestore REST requests
- */
-export async function getCloudAuthToken(): Promise<string | null> {
-  if (cachedToken && Date.now() < tokenExpiresAt) {
-    return cachedToken;
+export interface FirestoreOpResult<T = any> {
+  ok: boolean;
+  data?: T | null;
+  statusCode: number;
+  quotaExceeded?: boolean;
+  permissionDenied?: boolean;
+  notConfigured?: boolean;
+  error?: string;
+}
+
+function classifyFirestoreError(err: any): {
+  statusCode: number;
+  quotaExceeded: boolean;
+  permissionDenied: boolean;
+  message: string;
+} {
+  const msg = String(err?.message || err?.details || err || 'Unknown Firestore error');
+  const code = err?.code;
+
+  if (
+    code === 8 ||
+    code === 'resource-exhausted' ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Quota exceeded') ||
+    msg.includes('429')
+  ) {
+    recordFirestoreQuotaExceeded(429, msg);
+    return {
+      statusCode: 429,
+      quotaExceeded: true,
+      permissionDenied: false,
+      message: 'Firebase Firestore quota exceeded (429 RESOURCE_EXHAUSTED).',
+    };
   }
 
-  try {
-    const res = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${FIREBASE_API_KEY}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: SYSTEM_ADMIN_EMAIL,
-          password: SYSTEM_ADMIN_PASS,
-          returnSecureToken: true,
-        }),
+  if (
+    code === 7 ||
+    code === 'permission-denied' ||
+    msg.includes('PERMISSION_DENIED') ||
+    msg.includes('Missing or insufficient permissions') ||
+    msg.includes('403')
+  ) {
+    return {
+      statusCode: 403,
+      quotaExceeded: false,
+      permissionDenied: true,
+      message: 'Firestore permission denied (403 PERMISSION_DENIED).',
+    };
+  }
+
+  return {
+    statusCode: 500,
+    quotaExceeded: false,
+    permissionDenied: false,
+    message: msg,
+  };
+}
+
+// Short-lived per-workspace, per-client response cache (strictly scoped by `${workspaceId}:${clientId}`)
+const clientDocCache = new Map<string, { client: Client; company: Company | null; cachedAt: number }>();
+const CLIENT_CACHE_TTL_MS = 30_000;
+
+export function invalidateClientCloudCache(clientId?: string, workspaceId: string = 'ws-main'): void {
+  if (clientId) {
+    clientDocCache.delete(`${workspaceId}:${clientId.toLowerCase().trim()}`);
+  } else {
+    clientDocCache.clear();
+  }
+}
+
+// ============================================================================
+// CORE DOCUMENT OPERATIONS (Firebase Admin SDK primary, Bearer REST fallback)
+// ============================================================================
+export async function saveDocToFirestoreDetailed(
+  collectionName: string,
+  docId: string,
+  data: Record<string, any>,
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
+): Promise<FirestoreOpResult<boolean>> {
+  if (isFirestoreQuotaThrottled()) {
+    return {
+      ok: false,
+      statusCode: 429,
+      quotaExceeded: true,
+      error: 'Firestore quota circuit breaker active.',
+    };
+  }
+
+  const payload = stripUndefinedDeep({
+    ...data,
+    id: docId,
+    workspaceId,
+    updatedAt: data.updatedAt || Date.now(),
+  });
+
+  if (isOfflineVitestMode()) {
+    return { ok: true, data: true, statusCode: 200 };
+  }
+
+  // 1. Primary: Official Firebase Admin SDK (server-side Service Account authorization)
+  if (isFirebaseAdminConfigured()) {
+    const db = getAdminFirestore();
+    if (db) {
+      try {
+        await db
+          .collection('workspaces')
+          .doc(workspaceId)
+          .collection(collectionName)
+          .doc(docId)
+          .set(payload, { merge: true });
+        return { ok: true, data: true, statusCode: 200 };
+      } catch (err: any) {
+        const classified = classifyFirestoreError(err);
+        return {
+          ok: false,
+          statusCode: classified.statusCode,
+          quotaExceeded: classified.quotaExceeded,
+          permissionDenied: classified.permissionDenied,
+          error: classified.message,
+        };
       }
-    );
-
-    const data = await res.json();
-    if (res.ok && data.idToken) {
-      cachedToken = data.idToken;
-      // Expires in 3600 seconds; refresh after 3000 seconds
-      tokenExpiresAt = Date.now() + 3000 * 1000;
-      return cachedToken;
-    } else {
-      console.warn('Failed to obtain cloud admin auth token:', data);
-      return null;
     }
-  } catch (err) {
-    console.error('Error authenticating system admin for cloud sync:', err);
-    return null;
   }
+
+  // 2. Authenticated Caller REST Fallback (ONLY when caller supplied a genuine Firebase ID token)
+  if (bearerIdToken) {
+    const keyQuery = FIREBASE_API_KEY && !process.env.FIRESTORE_EMULATOR_HOST ? `?key=${FIREBASE_API_KEY}` : '';
+    const url = `${getFirestoreRestBase()}/workspaces/${workspaceId}/${collectionName}/${docId}${keyQuery}`;
+    try {
+      const res = await fetch(url, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${bearerIdToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fields: objToDocumentFields(payload) }),
+      });
+
+      if (res.status === 429) {
+        recordFirestoreQuotaExceeded(429, 'Firestore write quota exceeded (429 RESOURCE_EXHAUSTED).');
+        return { ok: false, statusCode: 429, quotaExceeded: true, error: 'Firestore quota exceeded.' };
+      }
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        const classified = classifyFirestoreError({ message: `${res.status} ${errText}` });
+        return {
+          ok: false,
+          statusCode: res.status === 403 ? 403 : classified.statusCode,
+          quotaExceeded: classified.quotaExceeded,
+          permissionDenied: res.status === 403 || classified.permissionDenied,
+          error: errText || classified.message,
+        };
+      }
+      return { ok: true, data: true, statusCode: 200 };
+    } catch (err: any) {
+      return { ok: false, statusCode: 500, error: err?.message || 'Network error writing to Firestore.' };
+    }
+  }
+
+  return {
+    ok: false,
+    statusCode: 503,
+    notConfigured: true,
+    error:
+      'Firebase Admin SDK is not configured. Set FIREBASE_SERVICE_ACCOUNT_KEY (or FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY) in environment variables.',
+  };
 }
 
-/**
- * Saves a document to Cloud Firestore
- */
 export async function saveDocToFirestore(
   collectionName: string,
   docId: string,
   data: Record<string, any>,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<boolean> {
-  if (isFirestoreQuotaThrottled()) {
-    return false;
-  }
-
-  const idToken = await getCloudAuthToken();
-  if (!idToken) return false;
-
-  const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/workspaces/${workspaceId}/${collectionName}/${docId}?key=${FIREBASE_API_KEY}`;
-  const fields = objToDocumentFields({ ...data, id: docId, updatedAt: Date.now() });
-
-  try {
-    const res = await fetch(url, {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ fields }),
-    });
-
-    if (res.status === 401) {
-      cachedToken = null;
-      tokenExpiresAt = 0;
-      return false;
-    }
-
-    if (res.status === 429) {
-      recordFirestoreQuotaExceeded(429, 'Firestore write quota exceeded (429 RESOURCE_EXHAUSTED).');
-      return false;
-    }
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      if (errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota exceeded')) {
-        recordFirestoreQuotaExceeded(429, errText);
-      } else {
-        lastFirestoreErrorCode = res.status;
-        lastFirestoreErrorMessage = errText;
-        console.warn(`Firestore write failed on ${collectionName}/${docId} (${res.status}):`, errText);
-      }
-      return false;
-    }
-
-    lastFirestoreErrorCode = null;
-    lastFirestoreErrorMessage = null;
-    return true;
-  } catch (err: any) {
-    console.error(`Network error writing to ${collectionName}/${docId}:`, err);
-    lastFirestoreErrorCode = 500;
-    lastFirestoreErrorMessage = err?.message || 'Network error writing to Firestore';
-    return false;
-  }
+  const res = await saveDocToFirestoreDetailed(collectionName, docId, data, workspaceId, bearerIdToken);
+  return res.ok;
 }
 
-/**
- * Reads a document from Cloud Firestore
- */
+export async function getDocFromFirestoreDetailed<T = Record<string, any>>(
+  collectionName: string,
+  docId: string,
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
+): Promise<FirestoreOpResult<T>> {
+  if (isFirestoreQuotaThrottled()) {
+    return {
+      ok: false,
+      data: null,
+      statusCode: 429,
+      quotaExceeded: true,
+      error: 'Firestore quota circuit breaker active.',
+    };
+  }
+
+  // 1. Primary: Official Firebase Admin SDK
+  if (isFirebaseAdminConfigured()) {
+    const db = getAdminFirestore();
+    if (db) {
+      try {
+        const snap = await db
+          .collection('workspaces')
+          .doc(workspaceId)
+          .collection(collectionName)
+          .doc(docId)
+          .get();
+
+        if (!snap.exists) {
+          return { ok: true, data: null, statusCode: 404 };
+        }
+        return { ok: true, data: snap.data() as T, statusCode: 200 };
+      } catch (err: any) {
+        const classified = classifyFirestoreError(err);
+        return {
+          ok: false,
+          data: null,
+          statusCode: classified.statusCode,
+          quotaExceeded: classified.quotaExceeded,
+          permissionDenied: classified.permissionDenied,
+          error: classified.message,
+        };
+      }
+    }
+  }
+
+  // 2. Authenticated Caller REST Fallback (using caller's own verified Firebase ID Token)
+  if (bearerIdToken) {
+    const keyQuery = FIREBASE_API_KEY && !process.env.FIRESTORE_EMULATOR_HOST ? `?key=${FIREBASE_API_KEY}` : '';
+    const url = `${getFirestoreRestBase()}/workspaces/${workspaceId}/${collectionName}/${docId}${keyQuery}`;
+    try {
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${bearerIdToken}` },
+      });
+
+      if (res.status === 404) {
+        return { ok: true, data: null, statusCode: 404 };
+      }
+      if (res.status === 429) {
+        recordFirestoreQuotaExceeded(429, 'Firestore read quota exceeded (429 RESOURCE_EXHAUSTED).');
+        return { ok: false, data: null, statusCode: 429, quotaExceeded: true, error: 'Firestore quota exceeded.' };
+      }
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        const classified = classifyFirestoreError({ message: `${res.status} ${errText}` });
+        return {
+          ok: false,
+          data: null,
+          statusCode: res.status === 403 ? 403 : classified.statusCode,
+          quotaExceeded: classified.quotaExceeded,
+          permissionDenied: res.status === 403 || classified.permissionDenied,
+          error: errText || classified.message,
+        };
+      }
+      const docJson = await res.json();
+      return { ok: true, data: documentFieldsToObj(docJson.fields) as T, statusCode: 200 };
+    } catch (err: any) {
+      return {
+        ok: false,
+        data: null,
+        statusCode: 500,
+        error: err?.message || 'Network error reading from Firestore.',
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    data: null,
+    statusCode: 503,
+    notConfigured: true,
+    error: 'Firebase Admin SDK is not configured on this server.',
+  };
+}
+
 export async function getDocFromFirestore(
   collectionName: string,
   docId: string,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<Record<string, any> | null> {
-  if (isFirestoreQuotaThrottled()) {
-    return null;
-  }
-
-  const idToken = await getCloudAuthToken();
-  if (!idToken) return null;
-
-  const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/workspaces/${workspaceId}/${collectionName}/${docId}?key=${FIREBASE_API_KEY}`;
-
-  try {
-    const res = await fetch(url, {
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-      },
-    });
-
-    if (res.status === 401) {
-      cachedToken = null;
-      tokenExpiresAt = 0;
-      return null;
-    }
-
-    if (res.status === 404) {
-      lastFirestoreErrorCode = 404;
-      return null;
-    }
-
-    if (res.status === 429) {
-      recordFirestoreQuotaExceeded(429, 'Firestore read quota exceeded (429 RESOURCE_EXHAUSTED).');
-      return null;
-    }
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      if (errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota exceeded')) {
-        recordFirestoreQuotaExceeded(429, errText);
-      } else {
-        lastFirestoreErrorCode = res.status;
-        lastFirestoreErrorMessage = errText;
-        console.warn(`Firestore read failed on ${collectionName}/${docId} (${res.status})`);
-      }
-      return null;
-    }
-
-    lastFirestoreErrorCode = null;
-    lastFirestoreErrorMessage = null;
-    const data = await res.json();
-    return documentFieldsToObj(data.fields);
-  } catch (err: any) {
-    console.error(`Network error reading from ${collectionName}/${docId}:`, err);
-    lastFirestoreErrorCode = 500;
-    lastFirestoreErrorMessage = err?.message || 'Network error reading from Firestore';
-    return null;
-  }
+  const res = await getDocFromFirestoreDetailed(collectionName, docId, workspaceId, bearerIdToken);
+  return res.data || null;
 }
 
-/**
- * Deletes a document from Cloud Firestore
- */
 export async function deleteDocFromFirestore(
   collectionName: string,
   docId: string,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<boolean> {
-  const idToken = await getCloudAuthToken();
-  if (!idToken) return false;
+  if (isFirestoreQuotaThrottled()) return false;
 
-  const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/workspaces/${workspaceId}/${collectionName}/${docId}?key=${FIREBASE_API_KEY}`;
+  if (isOfflineVitestMode()) {
+    return true;
+  }
+
+  if (isFirebaseAdminConfigured()) {
+    const db = getAdminFirestore();
+    if (db) {
+      try {
+        await db
+          .collection('workspaces')
+          .doc(workspaceId)
+          .collection(collectionName)
+          .doc(docId)
+          .delete();
+        return true;
+      } catch (err: any) {
+        classifyFirestoreError(err);
+        return false;
+      }
+    }
+  }
+
+  if (bearerIdToken) {
+    const keyQuery = FIREBASE_API_KEY && !process.env.FIRESTORE_EMULATOR_HOST ? `?key=${FIREBASE_API_KEY}` : '';
+    const url = `${getFirestoreRestBase()}/workspaces/${workspaceId}/${collectionName}/${docId}${keyQuery}`;
+    try {
+      const res = await fetch(url, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${bearerIdToken}` },
+      });
+      return res.ok || res.status === 404;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+// ============================================================================
+// CLIENT-SCOPED COLLECTION QUERIES
+// ============================================================================
+export async function queryClientSubcollectionFromCloud<T = Record<string, any>>(
+  collectionName: string,
+  clientId: string,
+  fieldName: string = 'clientId',
+  workspaceId: string = 'ws-main'
+): Promise<T[]> {
+  if (!clientId || isFirestoreQuotaThrottled()) return [];
+  if (!isFirebaseAdminConfigured()) return [];
+
+  const db = getAdminFirestore();
+  if (!db) return [];
 
   try {
-    const res = await fetch(url, {
-      method: 'DELETE',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-      },
-    });
+    const snap = await db
+      .collection('workspaces')
+      .doc(workspaceId)
+      .collection(collectionName)
+      .where(fieldName, '==', clientId)
+      .get();
 
-    return res.ok || res.status === 404;
-  } catch (err) {
-    console.error(`Network error deleting from ${collectionName}/${docId}:`, err);
-    return false;
+    return snap.docs.map((d) => d.data() as T);
+  } catch (err: any) {
+    classifyFirestoreError(err);
+    return [];
   }
 }
 
-/**
- * Saves a meeting to Cloud Firestore
- */
-export async function saveMeetingToCloud(
-  meeting: Meeting,
+export async function listWorkspaceCollectionFromCloud<T = Record<string, any>>(
+  collectionName: string,
   workspaceId: string = 'ws-main'
-): Promise<boolean> {
+): Promise<FirestoreOpResult<T[]>> {
+  if (isFirestoreQuotaThrottled()) {
+    return { ok: false, data: [], statusCode: 429, quotaExceeded: true, error: 'Quota throttled.' };
+  }
+  if (!isFirebaseAdminConfigured()) {
+    return {
+      ok: false,
+      data: [],
+      statusCode: 503,
+      notConfigured: true,
+      error: 'Firebase Admin SDK is not configured.',
+    };
+  }
+
+  const db = getAdminFirestore();
+  if (!db) {
+    return { ok: false, data: [], statusCode: 503, notConfigured: true, error: 'Admin Firestore unavailable.' };
+  }
+
+  try {
+    const snap = await db.collection('workspaces').doc(workspaceId).collection(collectionName).get();
+    return {
+      ok: true,
+      data: snap.docs.map((d) => d.data() as T),
+      statusCode: 200,
+    };
+  } catch (err: any) {
+    const classified = classifyFirestoreError(err);
+    return {
+      ok: false,
+      data: [],
+      statusCode: classified.statusCode,
+      quotaExceeded: classified.quotaExceeded,
+      permissionDenied: classified.permissionDenied,
+      error: classified.message,
+    };
+  }
+}
+
+// ============================================================================
+// DOMAIN RECORD HELPERS (Meetings, Leads, Activities, Email Records)
+// ============================================================================
+export async function saveMeetingToCloud(meeting: Meeting, workspaceId: string = 'ws-main', bearerIdToken?: string): Promise<boolean> {
   if (!meeting || !meeting.id) return false;
-  return saveDocToFirestore('meetings', meeting.id, meeting, workspaceId);
+  const targetClientId = meeting.relatedClientId || (meeting as any).clientId;
+  if (targetClientId) invalidateClientCloudCache(targetClientId, workspaceId);
+  return saveDocToFirestore('meetings', meeting.id, meeting, workspaceId, bearerIdToken);
 }
 
-/**
- * Deletes a meeting from Cloud Firestore
- */
-export async function deleteMeetingFromCloud(
-  meetingId: string,
-  workspaceId: string = 'ws-main'
-): Promise<boolean> {
+export async function deleteMeetingFromCloud(meetingId: string, workspaceId: string = 'ws-main', bearerIdToken?: string): Promise<boolean> {
   if (!meetingId) return false;
-  return deleteDocFromFirestore('meetings', meetingId, workspaceId);
+  return deleteDocFromFirestore('meetings', meetingId, workspaceId, bearerIdToken);
 }
 
-/**
- * Saves a lead/deal to Cloud Firestore
- */
-export async function saveLeadToCloud(
-  lead: LeadDeal,
-  workspaceId: string = 'ws-main'
-): Promise<boolean> {
+export async function saveLeadToCloud(lead: LeadDeal, workspaceId: string = 'ws-main', bearerIdToken?: string): Promise<boolean> {
   if (!lead || !lead.id) return false;
-  return saveDocToFirestore('leads', lead.id, lead, workspaceId);
+  if (lead.clientId) invalidateClientCloudCache(lead.clientId, workspaceId);
+  return saveDocToFirestore('leads', lead.id, lead, workspaceId, bearerIdToken);
 }
 
-/**
- * Deletes a lead/deal from Cloud Firestore
- */
-export async function deleteLeadFromCloud(
-  leadId: string,
-  workspaceId: string = 'ws-main'
-): Promise<boolean> {
+export async function deleteLeadFromCloud(leadId: string, workspaceId: string = 'ws-main', bearerIdToken?: string): Promise<boolean> {
   if (!leadId) return false;
-  return deleteDocFromFirestore('leads', leadId, workspaceId);
+  return deleteDocFromFirestore('leads', leadId, workspaceId, bearerIdToken);
 }
 
-/**
- * Saves an activity to Cloud Firestore
- */
-export async function saveActivityToCloud(
-  activity: LeadActivity,
-  workspaceId: string = 'ws-main'
-): Promise<boolean> {
+export async function saveActivityToCloud(activity: LeadActivity, workspaceId: string = 'ws-main', bearerIdToken?: string): Promise<boolean> {
   if (!activity || !activity.id) return false;
-  return saveDocToFirestore('activities', activity.id, activity, workspaceId);
+  if (activity.clientId) invalidateClientCloudCache(activity.clientId, workspaceId);
+  return saveDocToFirestore('activities', activity.id, activity, workspaceId, bearerIdToken);
 }
 
-/**
- * Deletes an activity from Cloud Firestore
- */
-export async function deleteActivityFromCloud(
-  activityId: string,
-  workspaceId: string = 'ws-main'
-): Promise<boolean> {
+export async function deleteActivityFromCloud(activityId: string, workspaceId: string = 'ws-main', bearerIdToken?: string): Promise<boolean> {
   if (!activityId) return false;
-  return deleteDocFromFirestore('activities', activityId, workspaceId);
+  return deleteDocFromFirestore('activities', activityId, workspaceId, bearerIdToken);
 }
 
-/**
- * Saves an email outreach statistics record to Cloud Firestore
- */
 export async function saveEmailRecordToCloud(
   record: EmailOutreachStatsRecord,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<boolean> {
   if (!record || !record.id) return false;
-  return saveDocToFirestore('emailOutreachRecords', record.id, record, workspaceId);
+  if (record.clientId) invalidateClientCloudCache(record.clientId, workspaceId);
+  return saveDocToFirestore('emailOutreachRecords', record.id, record, workspaceId, bearerIdToken);
 }
 
-/**
- * Deletes an email outreach statistics record from Cloud Firestore
- */
-export async function deleteEmailRecordFromCloud(
-  recordId: string,
-  workspaceId: string = 'ws-main'
-): Promise<boolean> {
+export async function deleteEmailRecordFromCloud(recordId: string, workspaceId: string = 'ws-main', bearerIdToken?: string): Promise<boolean> {
   if (!recordId) return false;
-  return deleteDocFromFirestore('emailOutreachRecords', recordId, workspaceId);
+  return deleteDocFromFirestore('emailOutreachRecords', recordId, workspaceId, bearerIdToken);
 }
 
-/**
- * Saves a client and associated company to Cloud Firestore and resilient persistent store
- */
+// ============================================================================
+// CLIENT & COMPANY AUTHORITATIVE PERSISTENCE
+// ============================================================================
+export async function saveClientToCloudDetailed(
+  client: Client,
+  company?: Company,
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
+): Promise<FirestoreOpResult<boolean>> {
+  if (!client || !client.id) {
+    return { ok: false, statusCode: 400, error: 'Invalid client payload.' };
+  }
+
+  const now = Date.now();
+  const clientPayload: Client = { ...client, updatedAt: client.updatedAt || now };
+
+  if (isOfflineVitestMode()) {
+    const store = loadPersistentStore();
+    store.clients[client.id] = clientPayload;
+    if (company && company.id) {
+      store.companies[company.id] = { ...company, updatedAt: company.updatedAt || now };
+    }
+    invalidateClientCloudCache(client.id, workspaceId);
+    return { ok: true, data: true, statusCode: 200 };
+  }
+
+  const clientRes = await saveDocToFirestoreDetailed('clients', client.id, clientPayload, workspaceId, bearerIdToken);
+  if (!clientRes.ok) {
+    return clientRes;
+  }
+
+  if (company && company.id) {
+    const companyRes = await saveDocToFirestoreDetailed(
+      'companies',
+      company.id,
+      { ...company, updatedAt: company.updatedAt || now },
+      workspaceId,
+      bearerIdToken
+    );
+    if (!companyRes.ok) {
+      return companyRes;
+    }
+  }
+
+  invalidateClientCloudCache(client.id, workspaceId);
+  return { ok: true, data: true, statusCode: 200 };
+}
+
 export async function saveClientToCloud(
   client: Client,
   company?: Company,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<boolean> {
-  if (!client || !client.id) return false;
-
-  // 1. Immediately persist to resilient local auth store (survives restarts & 429 quota limits)
-  try {
-    const store = loadPersistentStore();
-    store.clients[client.id] = { ...client, updatedAt: Date.now() };
-    if (company && company.id) {
-      store.companies[company.id] = { ...company, updatedAt: Date.now() };
-    }
-    savePersistentStore(store);
-  } catch (storeErr) {
-    console.warn('Persistent store client write notice:', storeErr);
-  }
-
-  // 2. Persist to Cloud Firestore
-  const clientSaved = await saveDocToFirestore('clients', client.id, client, workspaceId);
-
-  if (company && company.id) {
-    await saveDocToFirestore('companies', company.id, company, workspaceId);
-  }
-
-  return clientSaved;
+  const res = await saveClientToCloudDetailed(client, company, workspaceId, bearerIdToken);
+  return res.ok;
 }
 
-const clientFetchTimestamps = new Map<string, number>();
-const CLIENT_CLOUD_REFRESH_INTERVAL_MS = 60000;
-
-/**
- * Fetches a client and associated company from Cloud Firestore or resilient persistent store.
- * Optimized with smart in-memory caching to operate within Firebase Spark free tier limits.
- */
 export async function getClientFromCloud(
   clientId: string,
   workspaceId: string = 'ws-main',
-  forceRefresh: boolean = false
+  forceRefresh: boolean = false,
+  bearerIdToken?: string
 ): Promise<{
   client: Client | null;
   company: Company | null;
   quotaExceeded?: boolean;
+  permissionDenied?: boolean;
+  notConfigured?: boolean;
   errorCode?: number | null;
+  errorMessage?: string;
 }> {
   if (!clientId) return { client: null, company: null };
+  const cleanId = clientId.trim();
 
-  const store = loadPersistentStore();
-  let client: Client | null = store.clients[clientId] || null;
-  if (!client) {
-    const found = Object.values(store.clients).find(
-      (c) => c.id.toLowerCase() === clientId.toLowerCase()
-    );
-    if (found) client = found;
+  if (isFirestoreQuotaThrottled()) {
+    return {
+      client: null,
+      company: null,
+      quotaExceeded: true,
+      errorCode: 429,
+      errorMessage: 'Firestore quota circuit breaker active.',
+    };
   }
 
-  let company: Company | null =
-    client && client.companyId ? store.companies[client.companyId] || null : null;
-
-  const cacheKey = clientId.toLowerCase().trim();
-  const lastFetch = clientFetchTimestamps.get(cacheKey) || 0;
-  const isFresh = Date.now() - lastFetch < CLIENT_CLOUD_REFRESH_INTERVAL_MS;
-
-  // 1. Serve immediately from persistent store if fresh or if quota circuit breaker is active (0 Firestore reads)
-  if (client && company && !forceRefresh && (isFresh || isFirestoreQuotaThrottled())) {
+  if (isOfflineVitestMode()) {
+    const store = loadPersistentStore();
+    const client =
+      store.clients[cleanId] ||
+      Object.values(store.clients).find((c) => c.id.toLowerCase() === cleanId.toLowerCase()) ||
+      null;
+    const company = client?.companyId ? store.companies[client.companyId] || null : null;
     return { client, company };
   }
 
-  let clientQuotaExceeded = false;
-  let clientErrorCode: number | null = null;
-
-  // 2. Query Cloud Firestore only if not quota throttled
-  if (!isFirestoreQuotaThrottled()) {
-    try {
-      const rawClient = await getDocFromFirestore('clients', clientId, workspaceId);
-      clientFetchTimestamps.set(cacheKey, Date.now());
-      if (rawClient) {
-        client = rawClient as Client;
-        store.clients[client.id] = client;
-      } else {
-        const lastErr = getLastFirestoreError();
-        clientErrorCode = lastErr.code;
-        if (lastErr.code === 429) {
-          clientQuotaExceeded = true;
-        }
-      }
-    } catch (err) {
-      console.warn('Notice reading client from Firestore:', err);
+  const cacheKey = `${workspaceId}:${cleanId.toLowerCase()}`;
+  if (!forceRefresh) {
+    const cached = clientDocCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < CLIENT_CACHE_TTL_MS) {
+      return { client: cached.client, company: cached.company };
     }
   }
 
-  // 3. Fall back to resilient persistent store if Firestore read returned null / 429
+  const clientRes = await getDocFromFirestoreDetailed<Client>('clients', cleanId, workspaceId, bearerIdToken);
+
+  if (!clientRes.ok) {
+    return {
+      client: null,
+      company: null,
+      quotaExceeded: clientRes.quotaExceeded,
+      permissionDenied: clientRes.permissionDenied,
+      notConfigured: clientRes.notConfigured,
+      errorCode: clientRes.statusCode,
+      errorMessage: clientRes.error,
+    };
+  }
+
+  const client = clientRes.data || null;
   if (!client) {
-    if (store.clients[clientId]) {
-      client = store.clients[clientId];
-    } else {
-      const foundClient = Object.values(store.clients).find(
-        (c) => c.id.toLowerCase() === clientId.toLowerCase()
-      );
-      if (foundClient) client = foundClient;
+    return { client: null, company: null, errorCode: 404 };
+  }
+
+  let company: Company | null = null;
+  if (client.companyId) {
+    const compRes = await getDocFromFirestoreDetailed<Company>(
+      'companies',
+      client.companyId,
+      workspaceId,
+      bearerIdToken
+    );
+    if (compRes.ok && compRes.data) {
+      company = compRes.data;
     }
   }
 
-  if (client && client.companyId) {
-    if (!company || forceRefresh) {
-      if (!isFirestoreQuotaThrottled()) {
-        try {
-          const rawCompany = await getDocFromFirestore('companies', client.companyId, workspaceId);
-          if (rawCompany) {
-            company = rawCompany as Company;
-            store.companies[company.id] = company;
-          }
-        } catch (err) {
-          console.warn('Notice reading company from Firestore:', err);
-        }
-      }
-
-      if (!company) {
-        company = store.companies[client.companyId] || null;
-      }
-    }
-  }
-
-  return { client, company, quotaExceeded: clientQuotaExceeded, errorCode: clientErrorCode };
+  clientDocCache.set(cacheKey, { client, company, cachedAt: Date.now() });
+  return { client, company, errorCode: 200 };
 }
 
-/**
- * Saves a company to Cloud Firestore and resilient persistent store
- */
 export async function saveCompanyToCloud(
   company: Company,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<boolean> {
   if (!company || !company.id) return false;
-
-  try {
+  if (isOfflineVitestMode()) {
     const store = loadPersistentStore();
     store.companies[company.id] = { ...company, updatedAt: Date.now() };
-    savePersistentStore(store);
-  } catch (e) { }
-
-  return saveDocToFirestore('companies', company.id, company, workspaceId);
+    return true;
+  }
+  return saveDocToFirestore('companies', company.id, company, workspaceId, bearerIdToken);
 }
 
-/**
- * Reads a company from Cloud Firestore or resilient persistent store
- */
 export async function getCompanyFromCloud(
   companyId: string,
   workspaceId: string = 'ws-main',
-  forceRefresh: boolean = false
+  _forceRefresh: boolean = false,
+  bearerIdToken?: string
 ): Promise<Company | null> {
   if (!companyId) return null;
-
-  const store = loadPersistentStore();
-  if (store.companies[companyId] && !forceRefresh) {
-    return store.companies[companyId];
+  if (isOfflineVitestMode()) {
+    return loadPersistentStore().companies[companyId] || null;
   }
-
-  if (!isFirestoreQuotaThrottled()) {
-    try {
-      const raw = await getDocFromFirestore('companies', companyId, workspaceId);
-      if (raw) {
-        const comp = raw as Company;
-        store.companies[comp.id] = comp;
-        return comp;
-      }
-    } catch (e) { }
-  }
-
-  return store.companies[companyId] || null;
+  const res = await getDocFromFirestoreDetailed<Company>('companies', companyId, workspaceId, bearerIdToken);
+  return res.data || null;
 }
 
+// ============================================================================
+// CLIENT AUTH MAPPINGS (Permanent UID <-> Client ID authorization)
+// ============================================================================
 export interface ClientAuthMapping {
   uid?: string;
   firebaseUid?: string;
@@ -730,79 +795,61 @@ export interface ClientAuthMapping {
   createdAt?: number;
 }
 
-/**
- * Saves a permanent client authorization mapping by Firebase Auth UID and email in Cloud Firestore & persistent store
- */
 export async function saveClientAuthMappingToCloud(
   mapping: ClientAuthMapping,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<boolean> {
   if (!mapping || !mapping.clientId) return false;
-  const effectiveUid = mapping.uid || mapping.firebaseUid;
-  const sanitized = {
+  const effectiveUid = (mapping.uid || mapping.firebaseUid || '').trim();
+  if (!effectiveUid) return false;
+
+  const sanitized: ClientAuthMapping = {
     ...mapping,
     uid: effectiveUid,
+    firebaseUid: effectiveUid,
     workspaceId,
     updatedAt: Date.now(),
   };
 
-  // 1. Immediately update persistent local store
-  try {
+  if (isOfflineVitestMode()) {
     const store = loadPersistentStore();
-    if (effectiveUid) {
-      store.mappings[effectiveUid.trim()] = sanitized;
-    }
-    if (mapping.email) {
-      const existingUser = store.users[mapping.email.toLowerCase().trim()];
-      if (existingUser) {
-        store.users[mapping.email.toLowerCase().trim()] = {
-          ...existingUser,
-          firebaseUid: effectiveUid,
-          clientId: mapping.clientId,
-        };
-      }
-    }
-    savePersistentStore(store);
-  } catch (storeErr) {
-    console.warn('Persistent store mapping notice:', storeErr);
+    store.mappings[effectiveUid] = sanitized;
+    return true;
   }
 
-  let saved = true;
-  // 2. Save under clientPortalUsers and portalUsers
-  if (mapping.email) {
-    const emailDocId = 'user_' + mapping.email.toLowerCase().trim().replace(/[^a-zA-Z0-9_]/g, '_');
-    saved = (await saveDocToFirestore('clientPortalUsers', emailDocId, sanitized, workspaceId)) && saved;
-    saved = (await saveDocToFirestore('portalUsers', emailDocId, sanitized, workspaceId)) && saved;
-  }
+  // Consolidated single-document write to clientAuthMappings/{uid} (saves Spark quota)
+  const savedMapping = await saveDocToFirestore('clientAuthMappings', effectiveUid, sanitized, workspaceId, bearerIdToken);
 
-  // 3. Save under clientPortalUsers/uid_<uid> and clientAuthMappings collection for direct UID lookup
-  if (effectiveUid) {
-    const uidDocId = 'uid_' + effectiveUid.trim();
-    saved = (await saveDocToFirestore('clientPortalUsers', uidDocId, sanitized, workspaceId)) && saved;
-    saved = (await saveDocToFirestore('portalUsers', uidDocId, sanitized, workspaceId)) && saved;
-    saved = (await saveDocToFirestore('clientAuthMappings', effectiveUid.trim(), sanitized, workspaceId)) && saved;
-  }
+  // Also ensure Firestore workspace member doc exists for security rule enforcement
+  const role = mapping.role === 'client_guest' ? 'client_guest' : 'client_admin';
+  const memberPayload = {
+    id: effectiveUid,
+    uid: effectiveUid,
+    email: mapping.email,
+    clientId: mapping.clientId,
+    role,
+    status: mapping.status || 'active',
+    workspaceId,
+    updatedAt: Date.now(),
+  };
+  await saveDocToFirestore('members', effectiveUid, memberPayload, workspaceId, bearerIdToken);
 
-  return saved;
+  return savedMapping;
 }
 
-/**
- * Looks up client authorization mapping by Firebase Auth UID from persistent store or Cloud Firestore
- */
 export async function getClientAuthMappingByUid(
   uid: string,
   workspaceId: string = 'ws-main',
-  forceRefresh: boolean = false
+  _forceRefresh: boolean = false,
+  bearerIdToken?: string
 ): Promise<ClientAuthMapping | null> {
   if (!uid) return null;
   const trimmedUid = uid.trim();
-  const store = loadPersistentStore();
 
-  // 1. Check resilient persistent store first (0 Firestore reads)
-  if (!forceRefresh) {
-    if (store.mappings[trimmedUid]) {
-      return store.mappings[trimmedUid];
-    }
+  if (isOfflineVitestMode()) {
+    const store = loadPersistentStore();
+    if (store.mappings[trimmedUid]) return store.mappings[trimmedUid];
     const matchingUser = Object.values(store.users).find((u) => u.firebaseUid === trimmedUid);
     if (matchingUser) {
       return {
@@ -815,42 +862,29 @@ export async function getClientAuthMappingByUid(
         status: matchingUser.status,
       };
     }
+    return null;
   }
 
-  if (isFirestoreQuotaThrottled()) {
-    return store.mappings[trimmedUid] || null;
+  const mappingRes = await getDocFromFirestoreDetailed<ClientAuthMapping>(
+    'clientAuthMappings',
+    trimmedUid,
+    workspaceId,
+    bearerIdToken
+  );
+  if (mappingRes.ok && mappingRes.data) {
+    return mappingRes.data;
   }
 
-  // 2. Check Cloud Firestore clientAuthMappings
-  try {
-    const rawMapping = await getDocFromFirestore('clientAuthMappings', trimmedUid, workspaceId);
-    if (rawMapping) {
-      const mapping = rawMapping as ClientAuthMapping;
-      store.mappings[trimmedUid] = mapping;
-      return mapping;
-    }
-  } catch (e) { }
-
-  // 3. Check clientPortalUsers/uid_<uid>
-  try {
-    const rawClientPortalUser = await getDocFromFirestore('clientPortalUsers', 'uid_' + trimmedUid, workspaceId);
-    if (rawClientPortalUser) {
-      const mapping = rawClientPortalUser as ClientAuthMapping;
-      store.mappings[trimmedUid] = mapping;
-      return mapping;
-    }
-  } catch (e) { }
-
-  return store.mappings[trimmedUid] || null;
+  return null;
 }
 
-/**
- * Saves a client portal user permanently to Cloud Firestore & resilient persistent store
- * Note: Never stores plaintext passwords; only secure portalPasswordHash
- */
+// ============================================================================
+// CLIENT PORTAL USER / INVITATION RECORDS
+// ============================================================================
 export async function savePortalUserToCloud(
   user: ClientPortalUser,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<boolean> {
   if (!user || !user.email) return false;
   const normalizedEmail = user.email.toLowerCase().trim();
@@ -872,8 +906,7 @@ export async function savePortalUserToCloud(
     workspaceId: user.workspaceId || workspaceId,
   };
 
-  // 1. Immediately persist to resilient local auth store (survives server cold starts & 429 quota)
-  try {
+  if (isOfflineVitestMode()) {
     const store = loadPersistentStore();
     store.users[normalizedEmail] = sanitizedUser;
     if (user.firebaseUid) {
@@ -888,296 +921,232 @@ export async function savePortalUserToCloud(
         updatedAt: Date.now(),
       };
     }
-    savePersistentStore(store);
-  } catch (storeErr) {
-    console.warn('Persistent store portalUser write notice:', storeErr);
+    return true;
   }
 
-  // 2. Persist to Cloud Firestore: both clientPortalUsers (matching rules) and portalUsers
-  let saved = await saveDocToFirestore('clientPortalUsers', docId, sanitizedUser, workspaceId);
-  saved = (await saveDocToFirestore('portalUsers', docId, sanitizedUser, workspaceId)) || saved;
-
-  // If user has firebaseUid, also index under uid_<firebaseUid> and clientAuthMappings
+  // Write to clientPortalUsers only (single write instead of 5 redundant writes)
+  const saved = await saveDocToFirestore('clientPortalUsers', docId, sanitizedUser, workspaceId, bearerIdToken);
   if (user.firebaseUid) {
-    const uidTrimmed = user.firebaseUid.trim();
-    await saveDocToFirestore('clientPortalUsers', 'uid_' + uidTrimmed, sanitizedUser, workspaceId);
-    await saveDocToFirestore('portalUsers', 'uid_' + uidTrimmed, sanitizedUser, workspaceId);
-    await saveDocToFirestore('clientAuthMappings', uidTrimmed, sanitizedUser, workspaceId);
+    await saveClientAuthMappingToCloud(
+      {
+        uid: user.firebaseUid,
+        email: normalizedEmail,
+        clientId: user.clientId,
+        clientName: user.clientName,
+        role: user.role,
+        status: user.status,
+      },
+      workspaceId,
+      bearerIdToken
+    );
   }
-
   return saved;
 }
 
-/**
- * Reads a client portal user permanently from resilient persistent store or Cloud Firestore by email
- */
 export async function getPortalUserFromCloud(
   email: string,
   workspaceId: string = 'ws-main',
-  forceRefresh: boolean = false
+  _forceRefresh: boolean = false,
+  bearerIdToken?: string
 ): Promise<ClientPortalUser | null> {
   if (!email) return null;
   const normalizedEmail = email.toLowerCase().trim();
   const docId = 'user_' + normalizedEmail.replace(/[^a-zA-Z0-9_]/g, '_');
 
-  const store = loadPersistentStore();
-
-  // 1. Check persistent store first (0 Firestore reads)
-  if (!forceRefresh) {
-    if (store.users[normalizedEmail]) {
-      return store.users[normalizedEmail];
-    }
-    const matching = Object.values(store.users).find((u) => u.email.toLowerCase().trim() === normalizedEmail);
-    if (matching) return matching;
+  if (isOfflineVitestMode()) {
+    return loadPersistentStore().users[normalizedEmail] || null;
   }
 
-  if (isFirestoreQuotaThrottled()) {
-    return store.users[normalizedEmail] || null;
-  }
+  const res = await getDocFromFirestoreDetailed<ClientPortalUser>('clientPortalUsers', docId, workspaceId, bearerIdToken);
+  if (res.ok && res.data) return res.data;
 
-  // 2. Check Cloud Firestore clientPortalUsers
-  try {
-    const rawClientPortalUser = await getDocFromFirestore('clientPortalUsers', docId, workspaceId);
-    if (rawClientPortalUser) {
-      const user = rawClientPortalUser as ClientPortalUser;
-      store.users[normalizedEmail] = user;
-      return user;
-    }
-  } catch (e) { }
-
-  // 3. Check Cloud Firestore portalUsers
-  try {
-    const raw = await getDocFromFirestore('portalUsers', docId, workspaceId);
-    if (raw) {
-      const user = raw as ClientPortalUser;
-      store.users[normalizedEmail] = user;
-      return user;
-    }
-  } catch (e) { }
-
-  return store.users[normalizedEmail] || null;
+  const legacyRes = await getDocFromFirestoreDetailed<ClientPortalUser>('portalUsers', docId, workspaceId, bearerIdToken);
+  return legacyRes.data || null;
 }
 
-/**
- * Deletes a client portal user from Cloud Firestore and persistent store
- */
 export async function deletePortalUserFromCloud(
   email: string,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<boolean> {
   if (!email) return false;
   const normalizedEmail = email.toLowerCase().trim();
   const docId = 'user_' + normalizedEmail.replace(/[^a-zA-Z0-9_]/g, '_');
 
-  try {
-    const store = loadPersistentStore();
-    delete store.users[normalizedEmail];
-    savePersistentStore(store);
-  } catch (e) { }
+  if (isOfflineVitestMode()) {
+    delete loadPersistentStore().users[normalizedEmail];
+    return true;
+  }
 
-  await deleteDocFromFirestore('clientPortalUsers', docId, workspaceId);
-  return deleteDocFromFirestore('portalUsers', docId, workspaceId);
+  return deleteDocFromFirestore('clientPortalUsers', docId, workspaceId, bearerIdToken);
 }
 
-/**
- * Saves a direct access link to Cloud Firestore and persistent store
- */
+// ============================================================================
+// DIRECT ACCESS LINKS
+// ============================================================================
 export async function saveDirectLinkToCloud(
   link: ClientDirectAccessLink,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<boolean> {
   if (!link || !link.tokenHash || !link.clientId) return false;
 
-  // 1. Immediately persist to resilient local auth store
-  try {
+  if (isOfflineVitestMode()) {
     const store = loadPersistentStore();
-    if (!store.directLinks) store.directLinks = {};
     store.directLinks[link.tokenHash] = link;
     if (store.clients[link.clientId]) {
       store.clients[link.clientId].directAccessLink = link;
     }
-    savePersistentStore(store);
-  } catch (storeErr) {
-    console.warn('Persistent store directLink notice:', storeErr);
+    return true;
   }
 
-  // 2. Persist to Cloud Firestore under clientDirectLinks/{tokenHash}
-  let saved = await saveDocToFirestore('clientDirectLinks', link.tokenHash, link, workspaceId);
-
-  // 3. Update client record with directAccessLink in Firestore
-  try {
-    const { client } = await getClientFromCloud(link.clientId, workspaceId);
+  const saved = await saveDocToFirestore('clientDirectLinks', link.tokenHash, link, workspaceId, bearerIdToken);
+  if (saved) {
+    const { client } = await getClientFromCloud(link.clientId, workspaceId, true, bearerIdToken);
     if (client) {
       client.directAccessLink = link;
-      await saveClientToCloud(client, undefined, workspaceId);
+      await saveClientToCloud(client, undefined, workspaceId, bearerIdToken);
     }
-  } catch (e) {}
-
+  }
   return saved;
 }
 
-/**
- * Reads a direct access link by token hash from Cloud Firestore or persistent store
- */
 export async function getDirectLinkFromCloudByHash(
   tokenHash: string,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<ClientDirectAccessLink | null> {
   if (!tokenHash) return null;
   const trimmed = tokenHash.trim();
 
-  // 1. Check resilient persistent store first (0 Firestore reads)
-  const store = loadPersistentStore();
-  if (store.directLinks && store.directLinks[trimmed]) {
-    return store.directLinks[trimmed];
-  }
-
-  for (const c of Object.values(store.clients)) {
-    if (c.directAccessLink && c.directAccessLink.tokenHash === trimmed) {
-      return c.directAccessLink;
+  if (isOfflineVitestMode()) {
+    const store = loadPersistentStore();
+    if (store.directLinks[trimmed]) return store.directLinks[trimmed];
+    for (const c of Object.values(store.clients)) {
+      if (c.directAccessLink && c.directAccessLink.tokenHash === trimmed) {
+        return c.directAccessLink;
+      }
     }
-  }
-
-  if (isFirestoreQuotaThrottled()) {
     return null;
   }
 
-  // 2. Fall back to Cloud Firestore clientDirectLinks
-  try {
-    const rawLink = await getDocFromFirestore('clientDirectLinks', trimmed, workspaceId);
-    if (rawLink) {
-      const link = rawLink as ClientDirectAccessLink;
-      if (!store.directLinks) store.directLinks = {};
-      store.directLinks[trimmed] = link;
-      return link;
-    }
-  } catch (e) {}
-
-  return null;
+  const res = await getDocFromFirestoreDetailed<ClientDirectAccessLink>(
+    'clientDirectLinks',
+    trimmed,
+    workspaceId,
+    bearerIdToken
+  );
+  return res.data || null;
 }
 
-/**
- * Reads the direct access link for a specific client
- */
 export async function getDirectLinkFromCloudByClient(
   clientId: string,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<ClientDirectAccessLink | null> {
   if (!clientId) return null;
 
-  // 1. Check persistent store first (0 Firestore reads)
-  const store = loadPersistentStore();
-  if (store.clients[clientId]?.directAccessLink) {
-    return store.clients[clientId].directAccessLink;
+  if (isOfflineVitestMode()) {
+    const store = loadPersistentStore();
+    if (store.clients[clientId]?.directAccessLink) return store.clients[clientId].directAccessLink;
+    return Object.values(store.directLinks).find((l) => l.clientId === clientId && l.status !== 'revoked') || null;
   }
 
-  if (store.directLinks) {
-    const found = Object.values(store.directLinks).find((l) => l.clientId === clientId && l.status !== 'revoked');
-    if (found) return found;
-  }
-
-  // 2. Check client record from cloud (uses cached getClientFromCloud)
-  try {
-    const { client } = await getClientFromCloud(clientId, workspaceId);
-    if (client?.directAccessLink) {
-      return client.directAccessLink;
-    }
-  } catch (e) {}
-
-  return null;
+  const { client } = await getClientFromCloud(clientId, workspaceId, true, bearerIdToken);
+  return client?.directAccessLink || null;
 }
 
-/**
- * Revokes a direct access link in Cloud Firestore and persistent store
- */
 export async function revokeDirectLinkInCloud(
   clientId: string,
   tokenHash?: string,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<boolean> {
   if (!clientId) return false;
 
-  try {
+  if (isOfflineVitestMode()) {
     const store = loadPersistentStore();
     if (store.clients[clientId]?.directAccessLink) {
       store.clients[clientId].directAccessLink!.status = 'revoked';
       store.clients[clientId].directAccessLink!.revokedAt = Date.now();
     }
-    if (store.directLinks) {
-      for (const [hash, l] of Object.entries(store.directLinks)) {
-        if (l.clientId === clientId || (tokenHash && hash === tokenHash)) {
-          l.status = 'revoked';
-          l.revokedAt = Date.now();
-        }
+    for (const [hash, l] of Object.entries(store.directLinks)) {
+      if (l.clientId === clientId || (tokenHash && hash === tokenHash)) {
+        l.status = 'revoked';
+        l.revokedAt = Date.now();
       }
     }
-    savePersistentStore(store);
-  } catch (e) {}
+    return true;
+  }
 
   if (tokenHash) {
     await saveDocToFirestore(
       'clientDirectLinks',
       tokenHash,
-      {
-        status: 'revoked',
-        revokedAt: Date.now(),
-        clientId,
-      },
-      workspaceId
+      { status: 'revoked', revokedAt: Date.now(), clientId },
+      workspaceId,
+      bearerIdToken
     );
   }
 
-  try {
-    const { client } = await getClientFromCloud(clientId, workspaceId);
-    if (client && client.directAccessLink) {
-      client.directAccessLink.status = 'revoked';
-      client.directAccessLink.revokedAt = Date.now();
-      await saveClientToCloud(client, undefined, workspaceId);
+  const { client } = await getClientFromCloud(clientId, workspaceId, true, bearerIdToken);
+  if (client && client.directAccessLink) {
+    client.directAccessLink.status = 'revoked';
+    client.directAccessLink.revokedAt = Date.now();
+    if (client.directAccessLink.tokenHash) {
+      await saveDocToFirestore(
+        'clientDirectLinks',
+        client.directAccessLink.tokenHash,
+        client.directAccessLink,
+        workspaceId,
+        bearerIdToken
+      );
     }
-  } catch (e) {}
+    await saveClientToCloud(client, undefined, workspaceId, bearerIdToken);
+  }
 
   return true;
 }
 
-/**
- * Updates expiry for a direct access link
- */
 export async function updateDirectLinkExpiryInCloud(
   clientId: string,
   expiresAt: number | null,
-  workspaceId: string = 'ws-main'
+  workspaceId: string = 'ws-main',
+  bearerIdToken?: string
 ): Promise<boolean> {
   if (!clientId) return false;
 
-  try {
+  if (isOfflineVitestMode()) {
     const store = loadPersistentStore();
     if (store.clients[clientId]?.directAccessLink) {
       store.clients[clientId].directAccessLink!.expiresAt = expiresAt;
       store.clients[clientId].directAccessLink!.status =
         expiresAt && Date.now() > expiresAt ? 'expired' : 'active';
     }
-    if (store.directLinks) {
-      for (const l of Object.values(store.directLinks)) {
-        if (l.clientId === clientId && l.status !== 'revoked') {
-          l.expiresAt = expiresAt;
-          l.status = expiresAt && Date.now() > expiresAt ? 'expired' : 'active';
-        }
+    for (const l of Object.values(store.directLinks)) {
+      if (l.clientId === clientId && l.status !== 'revoked') {
+        l.expiresAt = expiresAt;
+        l.status = expiresAt && Date.now() > expiresAt ? 'expired' : 'active';
       }
     }
-    savePersistentStore(store);
-  } catch (e) {}
+    return true;
+  }
 
-  try {
-    const { client } = await getClientFromCloud(clientId, workspaceId);
-    if (client && client.directAccessLink) {
-      client.directAccessLink.expiresAt = expiresAt;
-      client.directAccessLink.status = expiresAt && Date.now() > expiresAt ? 'expired' : 'active';
-      await saveClientToCloud(client, undefined, workspaceId);
-      if (client.directAccessLink.tokenHash) {
-        await saveDocToFirestore('clientDirectLinks', client.directAccessLink.tokenHash, client.directAccessLink, workspaceId);
-      }
+  const { client } = await getClientFromCloud(clientId, workspaceId, true, bearerIdToken);
+  if (client && client.directAccessLink) {
+    client.directAccessLink.expiresAt = expiresAt;
+    client.directAccessLink.status = expiresAt && Date.now() > expiresAt ? 'expired' : 'active';
+    await saveClientToCloud(client, undefined, workspaceId, bearerIdToken);
+    if (client.directAccessLink.tokenHash) {
+      await saveDocToFirestore(
+        'clientDirectLinks',
+        client.directAccessLink.tokenHash,
+        client.directAccessLink,
+        workspaceId,
+        bearerIdToken
+      );
     }
-  } catch (e) {}
+  }
 
   return true;
 }

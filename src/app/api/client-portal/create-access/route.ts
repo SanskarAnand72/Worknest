@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { ClientPortalUser } from '@/types/revrecovery';
+import { getClientPortalLoginUrl } from '@/lib/domainConfig';
 import {
   ensureRegistryInitialized,
   hashPortalPassword,
@@ -9,25 +11,26 @@ import {
   registerPortalUser,
 } from '@/lib/invitationRegistry';
 import {
-  saveClientToCloud,
-  savePortalUserToCloud,
-  getPortalUserFromCloud,
   getClientFromCloud,
+  getPortalUserFromCloud,
+  saveClientToCloudDetailed,
+  savePortalUserToCloud,
+  saveClientAuthMappingToCloud,
   loadPersistentStore,
 } from '@/lib/firestoreCloudSync';
-import { ClientPortalUser } from '@/types/revrecovery';
-import { getClientPortalLoginUrl } from '@/lib/domainConfig';
+import { getAdminAuth, isEmulatorEnvironment, isFirebaseAdminConfigured } from '@/lib/firebaseAdmin';
+import { assertNotClientUserForAdminApi } from '@/lib/portalSession';
+
+function isOfflineVitestMode(): boolean {
+  return Boolean(process.env.VITEST && !isEmulatorEnvironment() && process.env.RUN_LIVE_FIREBASE_TESTS !== 'true');
+}
 
 /**
  * POST /api/client-portal/create-access
  * Handles:
- * 1. Admin sets or resets Client ID & Password.
+ * 1. Admin sets or resets Client ID & Password via Firebase Auth + Cloud Firestore.
  * 2. Revoke client access.
  * 3. Restore client access.
- *
- * Persists permanently to Cloud Firestore and in-memory registry.
- * Never stores plaintext passwords in Firestore, local storage, or application logs.
- * Does not require email addresses, email verification, or invitation acceptance.
  */
 export async function POST(req: NextRequest) {
   const reg = ensureRegistryInitialized();
@@ -35,19 +38,18 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
 
-    // Strict Backend Authorization:
-    // Only administrators can manage client portal access and passwords.
-    // External client portal users are strictly forbidden from creating or modifying access.
-    const callerEmail = (body.callerEmail || body.userEmail || req.headers.get('x-user-email') || req.headers.get('x-client-email') || '').trim().toLowerCase();
-    const callerRole = (body.callerRole || body.userRole || req.headers.get('x-user-role') || req.headers.get('x-client-role') || '').trim().toLowerCase();
-    const isClientFlag = body.isClientPortalUser === true || body.isClientUser === true || body.isClient === true;
-
-    if (callerRole.startsWith('client_') || isClientFlag || (callerEmail && reg.portalUsers.has(callerEmail) && !reg.portalUsers.get(callerEmail)?.role?.includes('admin'))) {
+    // Strict Backend Authorization: Client accounts cannot perform admin operations
+    const clientBlock = await assertNotClientUserForAdminApi(req, body);
+    if (clientBlock.blocked) {
       return NextResponse.json(
-        { success: false, error: 'Access Denied: Only workspace administrators can manage client portal access.' },
-        { status: 403 }
+        { success: false, error: clientBlock.error },
+        { status: clientBlock.status || 403 }
       );
     }
+
+    const authHeader = req.headers.get('authorization');
+    const adminBearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+
     const {
       action,
       clientId,
@@ -60,7 +62,6 @@ export async function POST(req: NextRequest) {
       company: companyPayload,
     } = body;
 
-    // 1. Validation of target client ID
     if (!clientId || typeof clientId !== 'string' || !clientId.trim()) {
       return NextResponse.json(
         { success: false, error: 'Target Client ID is required.' },
@@ -69,45 +70,38 @@ export async function POST(req: NextRequest) {
     }
 
     const cleanClientId = clientId.trim();
+    const portalAuthEmail = `${cleanClientId.toLowerCase()}@revrecovery.portal`;
 
-    // 2. Resolve Client & Company (from registry, cloud, or payload)
-    if (clientPayload && clientPayload.id) {
-      registerClient(clientPayload, companyPayload);
-    }
-    if (companyPayload && companyPayload.id) {
-      registerCompany(companyPayload);
-    }
-
-    let targetClient = reg.clients.get(cleanClientId);
-    if (!targetClient && clientPayload) {
-      targetClient = clientPayload;
-      reg.clients.set(clientPayload.id, clientPayload);
-    }
-
-    if (!targetClient) {
-      const cloudRes = await getClientFromCloud(cleanClientId);
-      if (cloudRes.client) {
-        targetClient = cloudRes.client;
-        registerClient(cloudRes.client, cloudRes.company || undefined);
-      }
-    }
-
-    if (!targetClient) {
-      const store = loadPersistentStore();
-      if (store.clients[cleanClientId]) {
-        targetClient = store.clients[cleanClientId];
-        const storeCompany = store.companies[targetClient.companyId];
-        registerClient(targetClient, storeCompany);
-      }
-    }
-
-    if (!targetClient) {
-      // Case-insensitive lookup fallback
-      targetClient = Array.from(reg.clients.values()).find(
-        (c) =>
-          c.id.toLowerCase() === cleanClientId.toLowerCase() ||
-          (email && c.contactEmail && c.contactEmail.toLowerCase().trim() === email.toLowerCase().trim())
+    // Resolve client & company: Cloud Firestore first, then incoming payload / offline test registry
+    const cloudRes = await getClientFromCloud(cleanClientId, 'ws-main', true, adminBearerToken);
+    if (cloudRes.quotaExceeded) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Firebase database quota exceeded. Please try again shortly.',
+          code: 'QUOTA_EXCEEDED',
+        },
+        { status: 429 }
       );
+    }
+
+    let targetClient = cloudRes.client;
+    let company = cloudRes.company;
+
+    if (!targetClient && clientPayload && clientPayload.id === cleanClientId) {
+      targetClient = clientPayload;
+    }
+    if (!company && companyPayload && companyPayload.id) {
+      company = companyPayload;
+    }
+
+    if (isOfflineVitestMode()) {
+      if (!targetClient) {
+        targetClient = reg.clients.get(cleanClientId) || loadPersistentStore().clients[cleanClientId] || null;
+      }
+      if (!company && targetClient?.companyId) {
+        company = reg.companies.get(targetClient.companyId) || loadPersistentStore().companies[targetClient.companyId] || null;
+      }
     }
 
     if (!targetClient) {
@@ -117,56 +111,101 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    let company =
-      (companyPayload && companyPayload.id ? companyPayload : null) ||
-      reg.companies.get(targetClient.companyId);
-    if (!company) {
-      company = Array.from(reg.companies.values()).find(
-        (c) => c.id.toLowerCase() === targetClient!.companyId?.toLowerCase()
-      );
-    }
-    if (!company) {
-      const store = loadPersistentStore();
-      company = store.companies[targetClient.companyId] || null;
-    }
-
     const clientName = company?.name || 'Client';
-
-    // Normalized email handling (optional)
     const normalizedEmail =
       email && typeof email === 'string' && email.includes('@')
         ? email.trim().toLowerCase()
-        : targetClient.contactEmail?.trim().toLowerCase() || `${cleanClientId}@revrecovery.portal`;
+        : targetClient.contactEmail?.trim().toLowerCase() || portalAuthEmail;
+
+    // Require Firebase Admin SDK in real server environments (no fake persistence)
+    if (!isOfflineVitestMode() && !isFirebaseAdminConfigured()) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'ADMIN_SDK_NOT_CONFIGURED',
+          error:
+            'Firebase Admin SDK is not configured on the server. Set FIREBASE_SERVICE_ACCOUNT_KEY (or FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY) in Vercel Environment Variables to manage client credentials in Firebase.',
+        },
+        { status: 503 }
+      );
+    }
 
     // =========================================================================
     // ACTION: REVOKE CLIENT ACCESS
     // =========================================================================
     if (action === 'revokeAccess') {
-      let existingUser: ClientPortalUser | undefined =
-        reg.portalUsers.get(normalizedEmail) ||
-        (await getPortalUserFromCloud(normalizedEmail)) ||
-        Array.from(reg.portalUsers.values()).find((u) => u.clientId === targetClient!.id);
+      const adminAuth = getAdminAuth();
+      let uidToRevoke: string | undefined;
 
-      if (existingUser) {
-        existingUser = {
-          ...existingUser,
-          status: 'revoked',
-        };
-        registerPortalUser(existingUser);
-        await savePortalUserToCloud(existingUser);
+      if (!isOfflineVitestMode() && adminAuth) {
+        try {
+          const authUser = await adminAuth.getUserByEmail(portalAuthEmail);
+          uidToRevoke = authUser.uid;
+          await adminAuth.updateUser(authUser.uid, { disabled: true });
+          await adminAuth.revokeRefreshTokens(authUser.uid);
+        } catch (err: any) {
+          if (err?.code !== 'auth/user-not-found') {
+            console.warn('Notice disabling Firebase Auth user on revoke:', err?.message);
+          }
+        }
       }
 
       targetClient.portalAccessStatus = 'Disabled';
-      if (targetClient.portalSettings) {
-        targetClient.portalSettings.enabled = false;
+      targetClient.portalSettings = {
+        ...(targetClient.portalSettings || {
+          enabled: false,
+          allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
+          allowedTabs: ['overview', 'campaigns', 'meetings'],
+          kpiTargets: {},
+          sharedDocIds: [],
+        }),
+        enabled: false,
+      };
+      targetClient.updatedAt = Date.now();
+
+      const savedClient = await saveClientToCloudDetailed(targetClient, company || undefined, 'ws-main', adminBearerToken);
+      if (!savedClient.ok) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: savedClient.error || 'Failed to persist revocation in Firebase Firestore.',
+            code: savedClient.quotaExceeded ? 'QUOTA_EXCEEDED' : 'CLOUD_PERSISTENCE_FAILED',
+          },
+          { status: savedClient.statusCode || 500 }
+        );
       }
-      registerClient(targetClient, company);
-      await saveClientToCloud(targetClient, company);
+
+      if (uidToRevoke) {
+        await saveClientAuthMappingToCloud({
+          uid: uidToRevoke,
+          email: portalAuthEmail,
+          clientId: targetClient.id,
+          companyId: targetClient.companyId,
+          clientName,
+          role: 'client_admin',
+          status: 'revoked',
+        });
+      }
+
+      if (isOfflineVitestMode()) {
+        const store = loadPersistentStore();
+        let existingUser =
+          store.users[portalAuthEmail] ||
+          reg.portalUsers.get(portalAuthEmail) ||
+          reg.portalUsers.get(normalizedEmail) ||
+          (await getPortalUserFromCloud(portalAuthEmail)) ||
+          Array.from(reg.portalUsers.values()).find((u) => u.clientId === targetClient!.id);
+        if (existingUser) {
+          existingUser = { ...existingUser, status: 'revoked' };
+          registerPortalUser(existingUser);
+          await savePortalUserToCloud(existingUser);
+        }
+        registerClient(targetClient, company || undefined);
+      }
 
       return NextResponse.json({
         success: true,
-        message: `Client portal access for "${cleanClientId}" has been revoked.`,
-        user: existingUser,
+        message: `Client portal access for "${cleanClientId}" has been permanently revoked.`,
         client: targetClient,
       });
     }
@@ -175,31 +214,77 @@ export async function POST(req: NextRequest) {
     // ACTION: RESTORE CLIENT ACCESS
     // =========================================================================
     if (action === 'restoreAccess') {
-      let existingUser: ClientPortalUser | undefined =
-        reg.portalUsers.get(normalizedEmail) ||
-        (await getPortalUserFromCloud(normalizedEmail)) ||
-        Array.from(reg.portalUsers.values()).find((u) => u.clientId === targetClient!.id);
+      const adminAuth = getAdminAuth();
+      let uidToRestore: string | undefined;
 
-      if (existingUser) {
-        existingUser = {
-          ...existingUser,
-          status: 'active',
-        };
-        registerPortalUser(existingUser);
-        await savePortalUserToCloud(existingUser);
+      if (!isOfflineVitestMode() && adminAuth) {
+        try {
+          const authUser = await adminAuth.getUserByEmail(portalAuthEmail);
+          uidToRestore = authUser.uid;
+          await adminAuth.updateUser(authUser.uid, { disabled: false });
+        } catch (err: any) {
+          if (err?.code !== 'auth/user-not-found') {
+            console.warn('Notice re-enabling Firebase Auth user on restore:', err?.message);
+          }
+        }
       }
 
       targetClient.portalAccessStatus = 'Active';
-      if (targetClient.portalSettings) {
-        targetClient.portalSettings.enabled = true;
+      targetClient.portalSettings = {
+        ...(targetClient.portalSettings || {
+          enabled: true,
+          allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
+          allowedTabs: ['overview', 'campaigns', 'meetings'],
+          kpiTargets: {},
+          sharedDocIds: [],
+        }),
+        enabled: true,
+      };
+      targetClient.updatedAt = Date.now();
+
+      const savedClient = await saveClientToCloudDetailed(targetClient, company || undefined, 'ws-main', adminBearerToken);
+      if (!savedClient.ok) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: savedClient.error || 'Failed to restore access in Firebase Firestore.',
+            code: savedClient.quotaExceeded ? 'QUOTA_EXCEEDED' : 'CLOUD_PERSISTENCE_FAILED',
+          },
+          { status: savedClient.statusCode || 500 }
+        );
       }
-      registerClient(targetClient, company);
-      await saveClientToCloud(targetClient, company);
+
+      if (uidToRestore) {
+        await saveClientAuthMappingToCloud({
+          uid: uidToRestore,
+          email: portalAuthEmail,
+          clientId: targetClient.id,
+          companyId: targetClient.companyId,
+          clientName,
+          role: 'client_admin',
+          status: 'active',
+        });
+      }
+
+      if (isOfflineVitestMode()) {
+        const store = loadPersistentStore();
+        let existingUser =
+          store.users[portalAuthEmail] ||
+          reg.portalUsers.get(portalAuthEmail) ||
+          reg.portalUsers.get(normalizedEmail) ||
+          (await getPortalUserFromCloud(portalAuthEmail)) ||
+          Array.from(reg.portalUsers.values()).find((u) => u.clientId === targetClient!.id);
+        if (existingUser) {
+          existingUser = { ...existingUser, status: 'active' };
+          registerPortalUser(existingUser);
+          await savePortalUserToCloud(existingUser);
+        }
+        registerClient(targetClient, company || undefined);
+      }
 
       return NextResponse.json({
         success: true,
         message: `Client portal access for "${cleanClientId}" has been restored.`,
-        user: existingUser,
         client: targetClient,
       });
     }
@@ -221,246 +306,113 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Multi-Tenant Conflict Check if a real business email was provided
-    let existingUser: ClientPortalUser | undefined =
-      reg.portalUsers.get(normalizedEmail) || (await getPortalUserFromCloud(normalizedEmail)) || undefined;
-    if (existingUser) {
-      registerPortalUser(existingUser);
-    }
+    const effectiveRole = role === 'client_guest' ? 'client_guest' : 'client_admin';
+    let firebaseUid: string | undefined;
+    let authMethodNote = 'Client ID credentials configured in Firebase Authentication.';
 
-    const isLegacyDemoSyscraft = existingUser && (existingUser.clientId === 'client-syscraft' || existingUser.id === 'cpu-syscraft-aryan');
-    const isSameEmailRebind =
-      (targetClient.contactEmail && targetClient.contactEmail.toLowerCase().trim() === normalizedEmail) ||
-      (clientPayload?.contactEmail && clientPayload.contactEmail.toLowerCase().trim() === normalizedEmail) ||
-      (existingUser ? !reg.clients.has(existingUser.clientId) && !loadPersistentStore().clients[existingUser.clientId] : false);
-
-    if (
-      email &&
-      email.includes('@') &&
-      existingUser &&
-      existingUser.clientId !== targetClient.id &&
-      !isLegacyDemoSyscraft &&
-      !isSameEmailRebind
-    ) {
-      const otherClient = reg.clients.get(existingUser.clientId);
-      const otherCompany = otherClient ? reg.companies.get(otherClient.companyId) : undefined;
-      const otherName = existingUser.clientName || otherCompany?.name || existingUser.clientId;
-
-      return NextResponse.json(
-        {
-          success: false,
-          error: `Cross-Tenant Security: Email "${normalizedEmail}" is already linked to client "${otherName}". Each client must use a unique email address.`,
-        },
-        { status: 400 }
-      );
-    }
-
-    // Secure Firebase Authentication Account Creation
-    const apiKey = process.env.NEXT_PUBLIC_FIREBASE_API_KEY || 'AIzaSyBUd4q19huYhVmL0lKXWIJuLmB0j1TzEGM';
-    let authMethodNote = 'Client ID credentials configured securely in cloud.';
-    let firebaseUid: string | undefined = existingUser?.firebaseUid;
-
-    const portalAuthEmail = `${cleanClientId.toLowerCase().trim()}@revrecovery.portal`;
-    const displayNamePayload = JSON.stringify({
-      clientId: targetClient.id,
-      companyId: targetClient.companyId || `comp-${targetClient.id}`,
-      companyName: clientName,
-      status: 'Active',
-      role: role === 'client_guest' ? 'client_guest' : 'client_admin',
-    });
-    const metricsPayload = JSON.stringify(targetClient.operationalMetrics || {});
-
-    // Primary Provisioning: Cloud Account for Client ID
-    if (apiKey) {
-      try {
-        const signUpRes = await fetch(
-          `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${apiKey}`,
+    if (!isOfflineVitestMode()) {
+      const adminAuth = getAdminAuth();
+      if (!adminAuth) {
+        return NextResponse.json(
           {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
+            success: false,
+            code: 'ADMIN_SDK_NOT_CONFIGURED',
+            error: 'Firebase Admin Auth could not be initialized.',
+          },
+          { status: 503 }
+        );
+      }
+
+      try {
+        try {
+          const existingAuthUser = await adminAuth.getUserByEmail(portalAuthEmail);
+          await adminAuth.updateUser(existingAuthUser.uid, {
+            password,
+            disabled: false,
+            displayName: clientName,
+          });
+          firebaseUid = existingAuthUser.uid;
+          authMethodNote = 'Existing Firebase Authentication account updated with new password.';
+        } catch (lookupErr: any) {
+          if (lookupErr?.code === 'auth/user-not-found') {
+            const createdUser = await adminAuth.createUser({
               email: portalAuthEmail,
               password,
-              displayName: displayNamePayload,
-              returnSecureToken: true,
-            }),
-          }
-        );
-
-        const signUpData = await signUpRes.json();
-        if (signUpRes.ok && signUpData.idToken) {
-          authMethodNote = 'Firebase Authentication account created securely.';
-          if (signUpData.localId) {
-            firebaseUid = signUpData.localId;
-          }
-          // Store client metrics payload in photoUrl
-          try {
-            await fetch(
-              `https://identitytoolkit.googleapis.com/v1/accounts:update?key=${apiKey}`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  idToken: signUpData.idToken,
-                  photoUrl: metricsPayload,
-                  returnSecureToken: true,
-                }),
-              }
-            );
-          } catch (e) {}
-        } else if (signUpData.error?.message === 'EMAIL_EXISTS') {
-          authMethodNote = 'Existing Firebase Authentication account associated with client dashboard.';
-          // Try to sign in with provided password
-          try {
-            const signInRes = await fetch(
-              `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  email: portalAuthEmail,
-                  password,
-                  returnSecureToken: true,
-                }),
-              }
-            );
-            const signInData = await signInRes.json();
-            if (signInRes.ok && signInData.idToken) {
-              if (signInData.localId) {
-                firebaseUid = signInData.localId;
-              }
-              await fetch(
-                `https://identitytoolkit.googleapis.com/v1/accounts:update?key=${apiKey}`,
-                {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    idToken: signInData.idToken,
-                    displayName: displayNamePayload,
-                    photoUrl: metricsPayload,
-                    returnSecureToken: true,
-                  }),
-                }
-              );
-            } else {
-              // If password changed, try signing in with previous password if available
-              const prevPass = body.previousPassword || (targetClient as any).portalPassword;
-              if (prevPass) {
-                const prevSignInRes = await fetch(
-                  `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}`,
-                  {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      email: portalAuthEmail,
-                      password: prevPass,
-                      returnSecureToken: true,
-                    }),
-                  }
-                );
-                const prevSignInData = await prevSignInRes.json();
-                if (prevSignInRes.ok && prevSignInData.idToken) {
-                  await fetch(
-                    `https://identitytoolkit.googleapis.com/v1/accounts:update?key=${apiKey}`,
-                    {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({
-                        idToken: prevSignInData.idToken,
-                        password,
-                        displayName: displayNamePayload,
-                        photoUrl: metricsPayload,
-                        returnSecureToken: true,
-                      }),
-                    }
-                  );
-                }
-              }
-            }
-          } catch (signErr) {
-            console.warn('Existing account sign-in/update notice:', signErr);
+              displayName: clientName,
+              emailVerified: true,
+              disabled: false,
+            });
+            firebaseUid = createdUser.uid;
+            authMethodNote = 'New Firebase Authentication account created securely.';
+          } else {
+            throw lookupErr;
           }
         }
-      } catch (fbErr) {
-        console.warn('Firebase Auth REST provisioning notice:', fbErr);
-      }
 
-      // Secondary Provisioning: If business email provided and differs from portalAuthEmail
-      if (email && email.includes('@') && normalizedEmail !== portalAuthEmail) {
-        try {
-          await fetch(
-            `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${apiKey}`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                email: normalizedEmail,
-                password,
-                displayName: displayNamePayload,
-                returnSecureToken: true,
-              }),
-            }
-          );
-        } catch (e) {}
-      }
-    }
-
-    // 5. Store portal credentials hash (NEVER plaintext password)
-    const passwordHash = hashPortalPassword(password);
-    const portalUser: ClientPortalUser = {
-      id: existingUser?.id || `cpu-${targetClient.id}-${Date.now().toString(36)}`,
-      clientId: targetClient.id,
-      clientName: clientName,
-      name: name?.trim() || clientName,
-      email: normalizedEmail,
-      role: role === 'client_guest' ? 'client_guest' : 'client_admin',
-      status: 'active',
-      invitedBy: existingUser?.invitedBy || 'admin',
-      invitedAt: existingUser?.invitedAt || Date.now(),
-      lastLoginAt: existingUser?.lastLoginAt,
-      portalPasswordHash: passwordHash,
-      firebaseUid,
-      workspaceId: 'ws-main',
-      createdAt: existingUser?.createdAt || Date.now(),
-    };
-
-    // Permanent Cloud Firestore persistence
-    await savePortalUserToCloud(portalUser);
-    if (firebaseUid) {
-      try {
-        const { saveClientAuthMappingToCloud } = await import('@/lib/firestoreCloudSync');
-        await saveClientAuthMappingToCloud({
-          firebaseUid,
-          email: normalizedEmail,
+        // Bind verified custom claims directly onto the Firebase Auth user
+        await adminAuth.setCustomUserClaims(firebaseUid, {
           clientId: targetClient.id,
-          companyId: targetClient.companyId,
+          companyId: targetClient.companyId || `comp-${targetClient.id}`,
           workspaceId: 'ws-main',
-          createdAt: Date.now(),
+          role: effectiveRole,
         });
-      } catch (mapErr) {
-        console.warn('saveClientAuthMappingToCloud notice:', mapErr);
+      } catch (fbAuthErr: any) {
+        console.error('[CreateAccess] Firebase Admin Auth error:', fbAuthErr);
+        return NextResponse.json(
+          {
+            success: false,
+            error: fbAuthErr?.message || 'Failed to provision credentials in Firebase Authentication.',
+            code: 'FIREBASE_AUTH_ERROR',
+          },
+          { status: 500 }
+        );
       }
     }
 
-    // Update target client record
+    // Update target client record cleanly (NEVER store plaintext password; only keep hash in offline test double)
     targetClient.portalAccessStatus = 'Active';
     if (email && email.includes('@')) {
       targetClient.contactEmail = normalizedEmail;
     }
-    targetClient.portalPasswordHash = passwordHash;
-    if (!targetClient.portalSettings) {
-      targetClient.portalSettings = {
+
+    const offlineHash = isOfflineVitestMode() ? hashPortalPassword(password) : undefined;
+    if (offlineHash) {
+      targetClient.portalPasswordHash = offlineHash;
+    } else {
+      delete (targetClient as any).portalPasswordHash;
+    }
+
+    targetClient.portalSettings = {
+      ...(targetClient.portalSettings || {
         enabled: true,
         allowedMetrics: ['leads', 'outreach', 'meetings', 'conversions'],
         allowedTabs: ['overview', 'campaigns', 'meetings'],
         kpiTargets: {},
         sharedDocIds: [],
-        portalPasswordHash: passwordHash,
-      };
-    } else {
-      targetClient.portalSettings.enabled = true;
-      targetClient.portalSettings.portalPasswordHash = passwordHash;
+      }),
+      enabled: true,
+      ...(offlineHash ? { portalPasswordHash: offlineHash } : {}),
+    };
+    if (!offlineHash && targetClient.portalSettings) {
+      delete (targetClient.portalSettings as any).portalPasswordHash;
     }
+    targetClient.updatedAt = Date.now();
+
+    const portalUser: ClientPortalUser = {
+      id: `cpu-${targetClient.id}`,
+      clientId: targetClient.id,
+      clientName,
+      name: name?.trim() || clientName,
+      email: portalAuthEmail,
+      role: effectiveRole,
+      status: 'active',
+      invitedBy: 'admin',
+      invitedAt: Date.now(),
+      firebaseUid,
+      workspaceId: 'ws-main',
+      createdAt: targetClient.createdAt || Date.now(),
+      ...(offlineHash ? { portalPasswordHash: offlineHash } : {}),
+    };
 
     if (!targetClient.portalUserIds) {
       targetClient.portalUserIds = [];
@@ -469,21 +421,71 @@ export async function POST(req: NextRequest) {
       targetClient.portalUserIds.push(portalUser.id);
     }
 
-    await saveClientToCloud(targetClient, company);
-
-    // Update in-memory registry
-    registerPortalUser(portalUser);
-    registerCredentialHash(targetClient.id, passwordHash);
-    registerCredentialHash(normalizedEmail, passwordHash);
-    markEmailVerified(normalizedEmail);
-    registerClient(targetClient, company);
-
-    // 6. Generate Direct Portal Login URL with clientId (and email if provided)
-    const portalUrl = getClientPortalLoginUrl(
-      email && typeof email === 'string' && email.includes('@') ? normalizedEmail : undefined,
-      targetClient.id,
-      req.nextUrl?.origin
+    // Confirm authoritative Cloud Firestore persistence BEFORE returning success
+    const clientSaveRes = await saveClientToCloudDetailed(
+      targetClient,
+      company || undefined,
+      'ws-main',
+      adminBearerToken
     );
+    if (!clientSaveRes.ok) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: clientSaveRes.error || 'Failed to save client record in Cloud Firestore.',
+          code: clientSaveRes.quotaExceeded ? 'QUOTA_EXCEEDED' : 'CLOUD_PERSISTENCE_FAILED',
+        },
+        { status: clientSaveRes.statusCode || 500 }
+      );
+    }
+
+    if (firebaseUid) {
+      const mappingSaved = await saveClientAuthMappingToCloud(
+        {
+          uid: firebaseUid,
+          email: portalAuthEmail,
+          clientId: targetClient.id,
+          companyId: targetClient.companyId,
+          clientName,
+          workspaceId: 'ws-main',
+          role: effectiveRole,
+          status: 'active',
+          createdAt: Date.now(),
+        },
+        'ws-main',
+        adminBearerToken
+      );
+
+      if (!mappingSaved && !isOfflineVitestMode()) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Failed to save permanent UID-to-Client-ID mapping in Cloud Firestore.',
+            code: 'CLOUD_MAPPING_FAILED',
+          },
+          { status: 500 }
+        );
+      }
+
+      // Also save clientPortalUsers/{firebaseUid} so security rule hasValidActiveInvitation passes on direct Firestore reads
+      await savePortalUserToCloud(portalUser, 'ws-main', adminBearerToken);
+    }
+
+    if (isOfflineVitestMode()) {
+      registerPortalUser(portalUser);
+      if (offlineHash) {
+        registerCredentialHash(targetClient.id, offlineHash);
+        registerCredentialHash(portalAuthEmail, offlineHash);
+        if (email && email.includes('@')) {
+          registerCredentialHash(normalizedEmail, offlineHash);
+          markEmailVerified(normalizedEmail);
+        }
+      }
+      registerClient(targetClient, company || undefined);
+      await savePortalUserToCloud(portalUser);
+    }
+
+    const portalUrl = getClientPortalLoginUrl(undefined, targetClient.id, req.nextUrl?.origin);
 
     return NextResponse.json({
       success: true,
@@ -499,16 +501,12 @@ export async function POST(req: NextRequest) {
         status: portalUser.status,
         clientId: portalUser.clientId,
         clientName: portalUser.clientName,
+        firebaseUid,
       },
-      client: {
-        id: targetClient.id,
-        companyId: targetClient.companyId,
-        portalAccessStatus: targetClient.portalAccessStatus,
-        contactEmail: targetClient.contactEmail,
-      },
+      client: targetClient,
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Server error creating portal access.';
+    const message = err instanceof Error ? err.message : 'Failed to configure client access';
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }

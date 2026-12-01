@@ -70,15 +70,15 @@ service cloud.firestore {
     // ========================================================
     function isClientPortalActive(workspaceId, clientId) {
       return exists(/databases/$(database)/documents/workspaces/$(workspaceId)/clients/$(clientId)) &&
-        get(/databases/$(database)/documents/workspaces/$(workspaceId)/clients/$(clientId)).data.portalAccessStatus != 'Revoked' &&
+        !(get(/databases/$(database)/documents/workspaces/$(workspaceId)/clients/$(clientId)).data.portalAccessStatus in ['Revoked', 'Disabled']) &&
         (!('portalSettings' in get(/databases/$(database)/documents/workspaces/$(workspaceId)/clients/$(clientId)).data) ||
          get(/databases/$(database)/documents/workspaces/$(workspaceId)/clients/$(clientId)).data.portalSettings.enabled == true);
     }
 
     // ========================================================
-    // 8. MANDATORY ACTIVE INVITATION VERIFICATION
-    // Guarantees that client access is strictly tied to an existing, valid, non-revoked invitation.
-    // Missing, deleted, or revoked invitations strictly DENY client access.
+    // 8. MANDATORY ACTIVE INVITATION OR ADMIN CREDENTIAL MAPPING
+    // Guarantees that client access is strictly tied to an existing, valid, non-revoked invitation
+    // or admin-provisioned clientAuthMappings record. Missing, deleted, or revoked records strictly DENY access.
     // ========================================================
     function hasValidActiveInvitation(workspaceId) {
       let member = getMember(workspaceId);
@@ -90,9 +90,15 @@ service cloud.firestore {
          get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(member.invitationId)).data.status in ['invited', 'active'] &&
          get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(member.invitationId)).data.clientId == member.clientId) ||
         // Case 2: Invitation document exists directly keyed by member auth UID and is active
-        (exists(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(request.auth.uid)) &&
+        (!('invitationId' in member) &&
+         exists(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(request.auth.uid)) &&
          get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(request.auth.uid)).data.status in ['invited', 'active'] &&
-         get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(request.auth.uid)).data.clientId == member.clientId)
+         get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientPortalUsers/$(request.auth.uid)).data.clientId == member.clientId) ||
+        // Case 3: Admin-provisioned Client ID credential mapping (no orphaned invitationId)
+        (!('invitationId' in member) &&
+         exists(/databases/$(database)/documents/workspaces/$(workspaceId)/clientAuthMappings/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientAuthMappings/$(request.auth.uid)).data.status == 'active' &&
+         get(/databases/$(database)/documents/workspaces/$(workspaceId)/clientAuthMappings/$(request.auth.uid)).data.clientId == member.clientId)
       );
     }
 
@@ -151,7 +157,7 @@ service cloud.firestore {
     // Workspaces collection
     match /workspaces/{workspaceId} {
       allow read: if isInternalTeamMember(workspaceId) || isClientUser(workspaceId);
-      allow create: if isAuthenticated() && (request.resource.data.ownerId == request.auth.uid || !('ownerId' in request.resource.data));
+      allow create: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid;
       allow update, delete: if isWorkspaceAdmin(workspaceId);
 
       // Members Management (Prevents self-escalation and arbitrary client assignment)

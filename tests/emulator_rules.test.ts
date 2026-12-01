@@ -230,4 +230,58 @@ describe('Firebase Emulator Firestore Rules Verification Suite', () => {
     // Alice attempts to read Beta link -> FAILS
     await assertFails(aliceDb.doc(`workspaces/${wsId}/clientDirectLinks/hash-beta-token`).get());
   });
+
+  it('6. Workspace create enforces ownerId and Client ID auth mapping enforces isolation and revocation', async () => {
+    if (!testEnv) return;
+
+    const attackerDb = testEnv.authenticatedContext('attacker-uid', { email: 'attacker@evil.com' }).firestore();
+    // Creating a workspace without ownerId == request.auth.uid MUST FAIL
+    await assertFails(attackerDb.doc('workspaces/ws-hijack').set({ id: 'ws-hijack' }));
+    await assertFails(attackerDb.doc('workspaces/ws-hijack').set({ id: 'ws-hijack', ownerId: 'someone-else' }));
+    // Creating own workspace with ownerId == request.auth.uid SUCCEEDS
+    await assertSucceeds(attackerDb.doc('workspaces/ws-own').set({ id: 'ws-own', ownerId: 'attacker-uid' }));
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await db.doc(`workspaces/${wsId}`).set({ id: wsId, ownerId: 'owner-uid' });
+      await db.doc(`workspaces/${wsId}/clients/client-aryan`).set({
+        id: 'client-aryan',
+        name: 'Aryan Co',
+        portalAccessStatus: 'Active',
+      });
+      await db.doc(`workspaces/${wsId}/clients/client-harsh`).set({
+        id: 'client-harsh',
+        name: 'Harsh Co',
+        portalAccessStatus: 'Active',
+      });
+      await db.doc(`workspaces/${wsId}/members/aryan-uid`).set({
+        id: 'aryan-uid',
+        role: 'client_admin',
+        clientId: 'client-aryan',
+        status: 'active',
+      });
+      await db.doc(`workspaces/${wsId}/clientAuthMappings/aryan-uid`).set({
+        uid: 'aryan-uid',
+        clientId: 'client-aryan',
+        status: 'active',
+      });
+    });
+
+    const aryanDb = testEnv.authenticatedContext('aryan-uid', {
+      email: 'client-aryan@revrecovery.portal',
+    }).firestore();
+
+    await assertSucceeds(aryanDb.doc(`workspaces/${wsId}/clients/client-aryan`).get());
+    await assertFails(aryanDb.doc(`workspaces/${wsId}/clients/client-harsh`).get());
+
+    // Revoking portalAccessStatus to Disabled blocks client read immediately
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await db.doc(`workspaces/${wsId}/clients/client-aryan`).update({
+        portalAccessStatus: 'Disabled',
+      });
+    });
+
+    await assertFails(aryanDb.doc(`workspaces/${wsId}/clients/client-aryan`).get());
+  });
 });

@@ -145,13 +145,18 @@ interface RevRecoveryState {
   setPortalClientUser: (user: ClientPortalUser | null) => void;
   setIsClientPortalMode: (mode: boolean) => void;
   setPortalDateFilter: (filter: 'today' | 'week' | 'month' | 'quarter' | 'all') => void;
+  clearClientPortalSessionState: () => void;
   hydrateClientPortalSession: (session: {
     clientId?: string;
     user?: ClientPortalUser | null;
     client?: Client | null;
     company?: Company | null;
+    isolated?: boolean;
   }) => void;
-  fetchClientPortalDataFromCloud: (clientId: string, email?: string) => Promise<any>;
+  fetchClientPortalDataFromCloud: (
+    clientId: string,
+    options?: { force?: boolean }
+  ) => Promise<any>;
   inviteClientPortalUser: (clientId: string, data: { email: string; name: string; role?: ClientRole }) => Promise<{ user: ClientPortalUser; inviteLink: string }>;
   resendClientPortalInvitation: (id: string) => Promise<{ inviteLink: string }>;
   updateClientPortalUserRole: (id: string, role: ClientRole) => Promise<void>;
@@ -293,6 +298,9 @@ interface RevRecoveryState {
   exportLeadsToCSV: () => string;
 }
 
+let activePortalFetchController: AbortController | null = null;
+let currentPortalEpoch = 0;
+
 export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
   isInitialized: false,
   activeModule: 'hq',
@@ -346,6 +354,22 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
 
   init: async () => {
     if (get().isInitialized) return;
+
+    const isClientPortalRoute =
+      typeof window !== 'undefined' &&
+      window.location?.pathname?.startsWith('/client-portal');
+
+    // SECURITY & ISOLATION: Client Portal routes MUST NEVER preload all clients/leads/meetings
+    // from shared IndexedDB into Zustand state. Client portal data comes exclusively from
+    // authenticated server APIs scoped to the verified Client ID.
+    if (isClientPortalRoute) {
+      set({
+        isInitialized: true,
+        isClientPortalMode: true,
+      });
+      return;
+    }
+
     try {
       const data = await fetchRevRecoveryData();
 
@@ -365,74 +389,23 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         }
       }
 
-      // Check for active portal session in storage for mobile or new tabs
-      let sessionUser = get().portalClientUser;
-      let sessionClientId = get().portalClientId;
-      if (typeof window !== 'undefined') {
-        try {
-          const raw = localStorage.getItem('revrecovery_portal_session');
-          if (raw) {
-            const sess = JSON.parse(raw);
-            if (sess.clientId === 'client-syscraft' || sess.company?.name === 'syscraft') {
-              localStorage.removeItem('revrecovery_portal_session');
-            } else {
-              if (sess.client && sess.client.id !== 'client-syscraft' && !mergedClients.some((c) => c.id === sess.client.id)) {
-                mergedClients.push(sess.client);
-              }
-              if (sess.company && sess.company.id !== 'comp-syscraft' && !mergedCompanies.some((c) => c.id === sess.company.id)) {
-                mergedCompanies.push(sess.company);
-              }
-              if (!sessionClientId && (sess.clientId || sess.client?.id) && sess.clientId !== 'client-syscraft') {
-                sessionClientId = sess.clientId || sess.client?.id;
-              }
-              if (!sessionUser && sess.user && sess.user.id !== 'cpu-syscraft-aryan') {
-                sessionUser = sess.user;
-              }
-            }
-          }
-        } catch (e) {}
-      }
-
       // Filter out any legacy hardcoded syscraft references
-      const filteredCompanies = mergedCompanies.filter((c) => c.id !== 'comp-syscraft' && c.name?.toLowerCase() !== 'syscraft');
+      const filteredCompanies = mergedCompanies.filter(
+        (c) => c.id !== 'comp-syscraft' && c.name?.toLowerCase() !== 'syscraft'
+      );
       const filteredClients = mergedClients.filter((c) => c.id !== 'client-syscraft');
-      const filteredPortalUsers = (data.clientPortalUsers || []).filter((u: ClientPortalUser) => u.id !== 'cpu-syscraft-aryan' && u.clientId !== 'client-syscraft');
-
-      // Ensure any legacy demo operational metrics are zeroed out
-      const sanitizedClients = filteredClients.map((c) => {
-        if (
-          c.operationalMetrics &&
-          (c.operationalMetrics.targetAccounts === 450 || c.operationalMetrics.id === 'op-syscraft-1')
-        ) {
-          return {
-            ...c,
-            operationalMetrics: {
-              ...c.operationalMetrics,
-              targetAccounts: 0,
-              contactsReached: 0,
-              totalReplies: 0,
-              positiveReplies: 0,
-              qualifiedProspects: 0,
-              meetingsBooked: 0,
-              meetingsCompleted: 0,
-              dealsClosed: 0,
-              revenueGenerated: 0,
-            },
-          };
-        }
-        return c;
-      });
+      const filteredPortalUsers = (data.clientPortalUsers || []).filter(
+        (u: ClientPortalUser) =>
+          u.id !== 'cpu-syscraft-aryan' && u.clientId !== 'client-syscraft'
+      );
 
       set({
         isInitialized: true,
         companies: filteredCompanies,
         contacts: data.contacts,
         leads: data.leads,
-        clients: sanitizedClients,
+        clients: filteredClients,
         clientPortalUsers: filteredPortalUsers,
-        portalClientId: sessionClientId || get().portalClientId,
-        portalClientUser: sessionUser || get().portalClientUser,
-        isClientPortalMode: Boolean(sessionClientId || get().portalClientId || get().isClientPortalMode),
         projects: data.projects,
         tasks: data.tasks,
         meetings: data.meetings,
@@ -452,6 +425,51 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         customRecords: data.customRecords || [],
         emailOutreachRecords: data.emailOutreachRecords || [],
       });
+
+      // Hydrate authoritative workspace catalog from Cloud Firestore for Admin devices
+      const isBrowser =
+        typeof window !== 'undefined' &&
+        typeof window.document !== 'undefined' &&
+        !(typeof process !== 'undefined' && process.env.VITEST);
+      if (isBrowser) {
+        fetch('/api/client-portal/sync?mode=adminCatalog', { cache: 'no-store' })
+          .then(async (res) => {
+            if (!res.ok) return null;
+            return res.json();
+          })
+          .then((cloud) => {
+            if (!cloud?.success || get().isClientPortalMode) return;
+            const mergeById = <T extends { id: string; updatedAt?: number }>(
+              localArr: T[],
+              cloudArr: T[] | undefined
+            ): T[] => {
+              if (!Array.isArray(cloudArr)) return localArr;
+              const map = new Map<string, T>();
+              localArr.forEach((item) => map.set(item.id, item));
+              cloudArr.forEach((cloudItem) => {
+                const existing = map.get(cloudItem.id);
+                if (!existing || (cloudItem.updatedAt || 0) >= (existing.updatedAt || 0)) {
+                  map.set(cloudItem.id, cloudItem);
+                }
+              });
+              return Array.from(map.values());
+            };
+            set((state) => ({
+              clients: mergeById(state.clients, cloud.clients),
+              companies: mergeById(state.companies, cloud.companies),
+              meetings: mergeById(state.meetings, cloud.meetings),
+              leads: mergeById(state.leads, cloud.leads),
+              activities: mergeById(state.activities, cloud.activities),
+              emailOutreachRecords: mergeById(
+                state.emailOutreachRecords,
+                cloud.emailOutreachRecords
+              ),
+            }));
+          })
+          .catch(() => {
+            // Non-blocking catalog refresh
+          });
+      }
     } catch (err) {
       console.error('Failed to init RevRecovery store', err);
       set({ isInitialized: true, saveStatus: 'error' });
@@ -476,175 +494,250 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     }),
   setIsClientPortalMode: (mode) => set({ isClientPortalMode: mode }),
   setPortalDateFilter: (filter) => set({ portalDateFilter: filter }),
+  clearClientPortalSessionState: () => {
+    currentPortalEpoch += 1;
+    if (activePortalFetchController) {
+      activePortalFetchController.abort();
+      activePortalFetchController = null;
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem('revrecovery_portal_session');
+      } catch { }
+    }
+    const isPortalRoute =
+      typeof window !== 'undefined' &&
+      window.location?.pathname?.startsWith('/client-portal');
+
+    set({
+      portalClientId: null,
+      portalClientUser: null,
+      isClientPortalMode: false,
+      ...(isPortalRoute
+        ? {
+          clients: [],
+          companies: [],
+          meetings: [],
+          leads: [],
+          activities: [],
+          emailOutreachRecords: [],
+        }
+        : {}),
+    });
+  },
   hydrateClientPortalSession: (session) => {
-    const { clientId, user, client, company } = session;
+    const { clientId, user, client, company, isolated = true } = session;
     const current = get();
     const activeId = clientId || user?.clientId || client?.id || current.portalClientId || null;
     const resolvedUser = user !== undefined ? user : current.portalClientUser;
 
-    set({
-      portalClientId: activeId,
-      portalClientUser: resolvedUser,
-      isClientPortalMode: true,
-    });
+    if (client && activeId && client.id !== activeId) {
+      return;
+    }
 
-    if (client) {
-      const existingClients = get().clients;
-      const index = existingClients.findIndex((c) => c.id === client.id);
-      if (index >= 0) {
-        const existing = existingClients[index];
-        // Protect existing operational metrics if incoming client has zero/empty metrics
-        let mergedMetrics = client.operationalMetrics || existing.operationalMetrics;
-        if (existing.operationalMetrics && client.operationalMetrics) {
-          const existingNonZero = Object.values(existing.operationalMetrics).some(
-            (v) => typeof v === 'number' && v > 0
-          );
-          const incomingNonZero = Object.values(client.operationalMetrics).some(
-            (v) => typeof v === 'number' && v > 0
-          );
-          if (existingNonZero && !incomingNonZero && (existing.updatedAt || 0) >= (client.updatedAt || 0)) {
-            mergedMetrics = existing.operationalMetrics;
+    const switchingClient = Boolean(
+      current.portalClientId && activeId && current.portalClientId !== activeId
+    );
+    if (switchingClient) {
+      currentPortalEpoch += 1;
+      if (activePortalFetchController) {
+        activePortalFetchController.abort();
+        activePortalFetchController = null;
+      }
+    }
+
+    const shouldIsolateArrays =
+      isolated ||
+      switchingClient ||
+      (typeof window !== 'undefined' &&
+        window.location?.pathname?.startsWith('/client-portal'));
+
+    set((state) => {
+      let nextClients = state.clients;
+      if (client) {
+        if (shouldIsolateArrays) {
+          nextClients = [client];
+        } else {
+          const idx = state.clients.findIndex((c) => c.id === client.id);
+          if (idx >= 0) {
+            nextClients = [...state.clients];
+            nextClients[idx] = { ...state.clients[idx], ...client };
+          } else {
+            nextClients = [...state.clients, client];
           }
         }
-        const updated = [...existingClients];
-        updated[index] = { ...existing, ...client, operationalMetrics: mergedMetrics };
-        set({ clients: updated });
-      } else {
-        set({ clients: [...existingClients, client] });
+      } else if (switchingClient && shouldIsolateArrays) {
+        nextClients = [];
       }
-    }
 
-    if (company) {
-      const existingCompanies = get().companies;
-      const index = existingCompanies.findIndex((c) => c.id === company.id);
-      if (index >= 0) {
-        const updated = [...existingCompanies];
-        updated[index] = { ...updated[index], ...company };
-        set({ companies: updated });
-      } else {
-        set({ companies: [...existingCompanies, company] });
+      let nextCompanies = state.companies;
+      if (company) {
+        if (shouldIsolateArrays) {
+          nextCompanies = [company];
+        } else {
+          const idx = state.companies.findIndex((c) => c.id === company.id);
+          if (idx >= 0) {
+            nextCompanies = [...state.companies];
+            nextCompanies[idx] = { ...state.companies[idx], ...company };
+          } else {
+            nextCompanies = [...state.companies, company];
+          }
+        }
+      } else if (switchingClient && shouldIsolateArrays) {
+        nextCompanies = [];
       }
-    }
+
+      return {
+        portalClientId: activeId,
+        portalClientUser: resolvedUser,
+        isClientPortalMode: true,
+        clients: nextClients,
+        companies: nextCompanies,
+        ...(switchingClient && shouldIsolateArrays
+          ? {
+            meetings: [],
+            leads: [],
+            activities: [],
+            emailOutreachRecords: [],
+          }
+          : {}),
+      };
+    });
   },
 
-  fetchClientPortalDataFromCloud: async (clientId: string, email?: string) => {
-    if (!clientId) return null;
-    const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined';
-    if (!isBrowser && !(typeof process !== 'undefined' && process.env.VITEST)) return null;
+  fetchClientPortalDataFromCloud: async (
+    clientId: string,
+    options?: { force?: boolean }
+  ) => {
+    const isBrowser =
+      typeof window !== 'undefined' && typeof window.document !== 'undefined';
+    if (!isBrowser && !(typeof process !== 'undefined' && process.env.VITEST)) {
+      return null;
+    }
+
+    if (activePortalFetchController) {
+      activePortalFetchController.abort();
+    }
+    const controller = new AbortController();
+    activePortalFetchController = controller;
+    const requestEpoch = currentPortalEpoch;
+
     try {
-      const baseUrl = typeof window !== 'undefined' && window.location?.origin
-        ? window.location.origin
-        : 'http://localhost:3000';
-      const currentUser = get().portalClientUser || undefined;
-      let url = `${baseUrl}/api/client-portal/sync?clientId=${encodeURIComponent(clientId)}`;
-      if (currentUser?.directLinkTokenHash) {
-        url += `&tokenHash=${encodeURIComponent(currentUser.directLinkTokenHash)}`;
-      } else if (email) {
-        url += `&email=${encodeURIComponent(email)}`;
+      const baseUrl =
+        typeof window !== 'undefined' && window.location?.origin
+          ? window.location.origin
+          : 'http://localhost:3000';
+
+      const params = new URLSearchParams();
+      if (clientId) {
+        params.set('clientId', clientId);
+      }
+      if (options?.force) {
+        params.set('force', 'true');
+      } else {
+        const currentClient = get().clients.find((c) => c.id === clientId);
+        if (currentClient?.updatedAt) {
+          params.set('since', String(currentClient.updatedAt));
+        }
       }
 
-      // Add since timestamp if client already has updatedAt in store
-      const currentClient = get().clients.find((c) => c.id === clientId);
-      if (currentClient?.updatedAt) {
-        url += `&since=${currentClient.updatedAt}`;
+      const res = await fetch(`${baseUrl}/api/client-portal/sync?${params.toString()}`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+
+      if (requestEpoch !== currentPortalEpoch || controller.signal.aborted) {
+        return null;
       }
 
-      const res = await fetch(url);
-      if (res.status === 403) {
-        return { user: { status: 'revoked' } };
+      if (res.status === 401 || res.status === 403) {
+        const errData = await res.json().catch(() => ({}));
+        return {
+          revoked: Boolean(errData?.revoked || res.status === 403),
+          unauthorized: res.status === 401,
+          status: res.status,
+          error: errData?.error || 'Portal session is invalid or has been revoked.',
+        };
       }
+
+      if (res.status === 429) {
+        const errData = await res.json().catch(() => ({}));
+        return {
+          quotaExceeded: true,
+          status: 429,
+          error: errData?.error || 'Firebase quota exceeded.',
+        };
+      }
+
       if (res.ok) {
         const data = await res.json();
-        // If data is unchanged, skip hydration to avoid store thrashing or re-renders
-        if (data.unchanged) {
+        if (requestEpoch !== currentPortalEpoch || controller.signal.aborted) {
+          return null;
+        }
+
+        if (data.notModified || data.unchanged) {
           return data;
         }
 
         if (data.success && data.client) {
-          const clientToHydrate = {
+          const authorizedId = data.clientId || data.client.id;
+          if (clientId && authorizedId !== clientId) {
+            return {
+              unauthorized: true,
+              error: 'Session Client ID mismatch detected.',
+            };
+          }
+          const storeClientId = get().portalClientId;
+          if (storeClientId && authorizedId !== storeClientId) {
+            return null;
+          }
+
+          const clientToHydrate: Client = {
             ...data.client,
             operationalMetrics: data.metrics || data.client.operationalMetrics,
           };
           const currentUser = get().portalClientUser || undefined;
           get().hydrateClientPortalSession({
-            clientId,
+            clientId: authorizedId,
             user: currentUser,
             client: clientToHydrate,
             company: data.company,
+            isolated: true,
           });
 
-          if (typeof window !== 'undefined') {
-            try {
-              const raw = localStorage.getItem('revrecovery_portal_session');
-              if (raw) {
-                const existing = JSON.parse(raw);
-                localStorage.setItem(
-                  'revrecovery_portal_session',
-                  JSON.stringify({
-                    ...existing,
-                    clientId,
-                    client: clientToHydrate,
-                    company: data.company || existing.company,
-                    timestamp: Date.now(),
-                  })
-                );
-              }
-            } catch (e) {}
-          }
+          const incomingMeetings = Array.isArray(data.meetings)
+            ? data.meetings.filter((m: Meeting) => m.relatedClientId === authorizedId)
+            : [];
+          const incomingLeads = Array.isArray(data.leads)
+            ? data.leads.filter((l: LeadDeal) => l.clientId === authorizedId)
+            : [];
+          const incomingActivities = Array.isArray(data.activities)
+            ? data.activities.filter((a: LeadActivity) => a.clientId === authorizedId)
+            : [];
+          const rawEmailRecords = data.emailOutreachRecords || data.emailRecords;
+          const incomingEmailRecords = Array.isArray(rawEmailRecords)
+            ? rawEmailRecords.filter(
+              (er: EmailOutreachStatsRecord) => er.clientId === authorizedId
+            )
+            : [];
 
-          // Merge client's meetings if returned
-          if (Array.isArray(data.meetings)) {
-            const currentMeetings = get().meetings;
-            const updatedMeetings = [...currentMeetings];
-            data.meetings.forEach((m: Meeting) => {
-              const idx = updatedMeetings.findIndex((x) => x.id === m.id);
-              if (idx >= 0) updatedMeetings[idx] = { ...updatedMeetings[idx], ...m };
-              else updatedMeetings.push(m);
-            });
-            set({ meetings: updatedMeetings });
-          }
-
-          // Merge client's leads/deals if returned
-          if (Array.isArray(data.leads)) {
-            const currentLeads = get().leads;
-            const updatedLeads = [...currentLeads];
-            data.leads.forEach((l: LeadDeal) => {
-              const idx = updatedLeads.findIndex((x) => x.id === l.id);
-              if (idx >= 0) updatedLeads[idx] = { ...updatedLeads[idx], ...l };
-              else updatedLeads.push(l);
-            });
-            set({ leads: updatedLeads });
-          }
-
-          // Merge client's activities if returned
-          if (Array.isArray(data.activities)) {
-            const currentActivities = get().activities;
-            const updatedActivities = [...currentActivities];
-            data.activities.forEach((a: LeadActivity) => {
-              const idx = updatedActivities.findIndex((x) => x.id === a.id);
-              if (idx >= 0) updatedActivities[idx] = { ...updatedActivities[idx], ...a };
-              else updatedActivities.push(a);
-            });
-            set({ activities: updatedActivities });
-          }
-
-          // Merge client's emailRecords if returned
-          if (Array.isArray(data.emailRecords)) {
-            const currentEmailRecords = get().emailOutreachRecords;
-            const updatedEmailRecords = [...currentEmailRecords];
-            data.emailRecords.forEach((er: EmailOutreachStatsRecord) => {
-              const idx = updatedEmailRecords.findIndex((x) => x.id === er.id);
-              if (idx >= 0) updatedEmailRecords[idx] = { ...updatedEmailRecords[idx], ...er };
-              else updatedEmailRecords.push(er);
-            });
-            set({ emailOutreachRecords: updatedEmailRecords });
-          }
+          set({
+            meetings: incomingMeetings,
+            leads: incomingLeads,
+            activities: incomingActivities,
+            emailOutreachRecords: incomingEmailRecords,
+          });
 
           return data;
         }
       }
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return null;
       console.warn('[CloudSync] Notice checking cloud updates:', err);
+    } finally {
+      if (activePortalFetchController === controller) {
+        activePortalFetchController = null;
+      }
     }
     return null;
   },
@@ -679,10 +772,16 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined' && !(typeof process !== 'undefined' && process.env.VITEST);
     if (isBrowser) {
       try {
-        const { saveCompanyToCloud } = await import('@/lib/firestoreCloudSync');
-        await saveCompanyToCloud(newCompany);
+        await fetch('/api/client-portal/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'saveCompany',
+            company: newCompany,
+          }),
+        });
       } catch (syncErr) {
-        console.warn('[CloudSync] saveCompanyToCloud notice in addCompany:', syncErr);
+        console.warn('[CloudSync] saveCompany notice in addCompany:', syncErr);
       }
     }
     return newCompany;
@@ -699,10 +798,16 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined' && !(typeof process !== 'undefined' && process.env.VITEST);
       if (isBrowser) {
         try {
-          const { saveCompanyToCloud } = await import('@/lib/firestoreCloudSync');
-          await saveCompanyToCloud(target);
+          await fetch('/api/client-portal/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'saveCompany',
+              company: target,
+            }),
+          });
         } catch (syncErr) {
-          console.warn('[CloudSync] saveCompanyToCloud notice in updateCompany:', syncErr);
+          console.warn('[CloudSync] saveCompany notice in updateCompany:', syncErr);
         }
       }
     }
@@ -818,7 +923,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'saveLead', lead: newLead, clientId: newLead.clientId }),
-      }).catch(() => {});
+      }).catch(() => { });
     }
 
     return newLead;
@@ -834,11 +939,11 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const updated = get().leads.map((l) =>
       l.id === id
         ? {
-            ...l,
-            ...updates,
-            dealStatus: resolvedStatus || l.dealStatus || 'In Progress',
-            updatedAt: Date.now(),
-          }
+          ...l,
+          ...updates,
+          dealStatus: resolvedStatus || l.dealStatus || 'In Progress',
+          updatedAt: Date.now(),
+        }
         : l
     );
     set({ leads: updated });
@@ -850,7 +955,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'saveLead', lead: target, clientId: target.clientId }),
-        }).catch(() => {});
+        }).catch(() => { });
       }
     }
   },
@@ -866,7 +971,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'deleteLead', id, clientId: existing.clientId }),
-      }).catch(() => {});
+      }).catch(() => { });
     }
   },
 
@@ -1186,8 +1291,19 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
 
         if (!syncRes.ok) {
           const errData = await syncRes.json().catch(() => ({}));
-          throw new Error(errData.error || 'Failed to persist operational metrics to Cloud Firestore.');
+          set({ saveStatus: 'error' });
+          throw new Error(
+            errData.error || 'Failed to persist operational metrics to Cloud Firestore.'
+          );
         }
+        const syncData = await syncRes.json().catch(() => ({}));
+        if (syncData.cloudPersisted === false) {
+          set({ saveStatus: 'error' });
+          throw new Error(
+            syncData.error || 'Cloud Firestore persistence could not be confirmed.'
+          );
+        }
+        set({ saveStatus: 'saved' });
       } catch (cloudErr) {
         console.error('[CloudSync] Operational metrics cloud save error:', cloudErr);
         throw cloudErr;
@@ -1205,11 +1321,14 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
       await saveEntityToRevDB('clients', target);
 
       // Persist client and company to Cloud Firestore via synchronization API
-      const isBrowser = typeof window !== 'undefined' && typeof window.document !== 'undefined' && !(typeof process !== 'undefined' && process.env.VITEST);
+      const isBrowser =
+        typeof window !== 'undefined' &&
+        typeof window.document !== 'undefined' &&
+        !(typeof process !== 'undefined' && process.env.VITEST);
       if (isBrowser && !skipCloudSync) {
         try {
           const company = get().companies.find((comp) => comp.id === target.companyId);
-          await fetch('/api/client-portal/sync', {
+          const syncRes = await fetch('/api/client-portal/sync', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1219,7 +1338,15 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
               company,
             }),
           });
+          if (!syncRes.ok) {
+            const errData = await syncRes.json().catch(() => ({}));
+            set({ saveStatus: 'error' });
+            console.error('[CloudSync] Failed to persist client update:', errData.error);
+          } else {
+            set({ saveStatus: 'saved' });
+          }
         } catch (syncErr) {
+          set({ saveStatus: 'error' });
           console.warn('[CloudSync] Sync notice in updateClient:', syncErr);
         }
       }
@@ -1549,23 +1676,8 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
   },
 
   getClientPortalData: (clientId, dateFilter = 'all') => {
-    let client = get().clients.find((c) => c.id === clientId) || null;
+    const client = get().clients.find((c) => c.id === clientId) || null;
     let company = client ? get().companies.find((comp) => comp.id === client?.companyId) || null : null;
-
-    if ((!client || !company) && typeof window !== 'undefined') {
-      try {
-        const raw = localStorage.getItem('revrecovery_portal_session');
-        if (raw) {
-          const session = JSON.parse(raw);
-          if (session.client && session.client.id === clientId) {
-            client = client || session.client;
-            if (!company && session.company && session.company.id === client?.companyId) {
-              company = session.company;
-            }
-          }
-        }
-      } catch (e) {}
-    }
 
     const defaultSettings: ClientPortalSettings = {
       enabled: true,
@@ -1790,50 +1902,50 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     // Sanitize operational metrics to strictly hide internalNotes and internal financial details
     const sanitizedOpMetrics: Partial<ClientOperationalMetrics> | undefined = opMetrics
       ? {
-          id: opMetrics.id,
-          clientId: opMetrics.clientId,
-          reportingPeriod: opMetrics.reportingPeriod,
-          campaignStatus: opMetrics.campaignStatus,
-          targetAccounts: opMetrics.targetAccounts,
-          contactsReached: opMetrics.contactsReached,
-          totalReplies: opMetrics.totalReplies,
-          positiveReplies: opMetrics.positiveReplies,
-          qualifiedProspects: opMetrics.qualifiedProspects,
-          meetingsBooked: opMetrics.meetingsBooked,
-          meetingsCompleted: opMetrics.meetingsCompleted,
-          dealsClosed: opMetrics.dealsClosed,
-          revenueGenerated: opMetrics.revenueGenerated,
-          connectionRequestsSent: opMetrics.connectionRequestsSent,
-          connectionRequestsAccepted: opMetrics.connectionRequestsAccepted,
-          messagesSent: opMetrics.messagesSent,
-          meetingsUpcoming: opMetrics.meetingsUpcoming,
-          meetingsCancelled: opMetrics.meetingsCancelled,
-          meetingsRescheduled: opMetrics.meetingsRescheduled,
-          meetingNoShows: opMetrics.meetingNoShows,
-          dealsLost: opMetrics.dealsLost,
-          dealsInProgress: opMetrics.dealsInProgress,
-          linkedinConnectionRequestsSent: opMetrics.linkedinConnectionRequestsSent,
-          linkedinConnectionRequestsAccepted: opMetrics.linkedinConnectionRequestsAccepted,
-          linkedinProspectsMessaged: opMetrics.linkedinProspectsMessaged,
-          linkedinFollowUpsSent: opMetrics.linkedinFollowUpsSent,
-          linkedinRepliesReceived: opMetrics.linkedinRepliesReceived,
-          linkedinPositiveReplies: opMetrics.linkedinPositiveReplies,
-          linkedinInterestedProspects: opMetrics.linkedinInterestedProspects,
-          linkedinMeetingsBooked: opMetrics.linkedinMeetingsBooked,
-          emailProspectsContacted: opMetrics.emailProspectsContacted,
-          emailSent: opMetrics.emailSent,
-          emailFollowUpsSent: opMetrics.emailFollowUpsSent,
-          emailRepliesReceived: opMetrics.emailRepliesReceived,
-          emailPositiveReplies: opMetrics.emailPositiveReplies,
-          emailInterestedProspects: opMetrics.emailInterestedProspects,
-          emailBounced: opMetrics.emailBounced,
-          emailMeetingsBooked: opMetrics.emailMeetingsBooked,
-          historicalDate: opMetrics.historicalDate,
-          updatedBy: opMetrics.updatedBy,
-          updatedAt: opMetrics.updatedAt,
-          createdAt: opMetrics.createdAt,
-          internalNotes: undefined, // Strictly hidden
-        }
+        id: opMetrics.id,
+        clientId: opMetrics.clientId,
+        reportingPeriod: opMetrics.reportingPeriod,
+        campaignStatus: opMetrics.campaignStatus,
+        targetAccounts: opMetrics.targetAccounts,
+        contactsReached: opMetrics.contactsReached,
+        totalReplies: opMetrics.totalReplies,
+        positiveReplies: opMetrics.positiveReplies,
+        qualifiedProspects: opMetrics.qualifiedProspects,
+        meetingsBooked: opMetrics.meetingsBooked,
+        meetingsCompleted: opMetrics.meetingsCompleted,
+        dealsClosed: opMetrics.dealsClosed,
+        revenueGenerated: opMetrics.revenueGenerated,
+        connectionRequestsSent: opMetrics.connectionRequestsSent,
+        connectionRequestsAccepted: opMetrics.connectionRequestsAccepted,
+        messagesSent: opMetrics.messagesSent,
+        meetingsUpcoming: opMetrics.meetingsUpcoming,
+        meetingsCancelled: opMetrics.meetingsCancelled,
+        meetingsRescheduled: opMetrics.meetingsRescheduled,
+        meetingNoShows: opMetrics.meetingNoShows,
+        dealsLost: opMetrics.dealsLost,
+        dealsInProgress: opMetrics.dealsInProgress,
+        linkedinConnectionRequestsSent: opMetrics.linkedinConnectionRequestsSent,
+        linkedinConnectionRequestsAccepted: opMetrics.linkedinConnectionRequestsAccepted,
+        linkedinProspectsMessaged: opMetrics.linkedinProspectsMessaged,
+        linkedinFollowUpsSent: opMetrics.linkedinFollowUpsSent,
+        linkedinRepliesReceived: opMetrics.linkedinRepliesReceived,
+        linkedinPositiveReplies: opMetrics.linkedinPositiveReplies,
+        linkedinInterestedProspects: opMetrics.linkedinInterestedProspects,
+        linkedinMeetingsBooked: opMetrics.linkedinMeetingsBooked,
+        emailProspectsContacted: opMetrics.emailProspectsContacted,
+        emailSent: opMetrics.emailSent,
+        emailFollowUpsSent: opMetrics.emailFollowUpsSent,
+        emailRepliesReceived: opMetrics.emailRepliesReceived,
+        emailPositiveReplies: opMetrics.emailPositiveReplies,
+        emailInterestedProspects: opMetrics.emailInterestedProspects,
+        emailBounced: opMetrics.emailBounced,
+        emailMeetingsBooked: opMetrics.emailMeetingsBooked,
+        historicalDate: opMetrics.historicalDate,
+        updatedBy: opMetrics.updatedBy,
+        updatedAt: opMetrics.updatedAt,
+        createdAt: opMetrics.createdAt,
+        internalNotes: undefined, // Strictly hidden
+      }
       : undefined;
 
     // Detailed outreach performance metrics
@@ -1876,9 +1988,9 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const meetingsUpcoming = opMetrics?.meetingsUpcoming !== undefined && opMetrics.meetingsUpcoming > 0
       ? opMetrics.meetingsUpcoming
       : rawMeetings.filter((m) => {
-          const outcome = m.status || m.outcome;
-          return (outcome === 'Scheduled' || outcome === 'Rescheduled') && m.date >= todayStr;
-        }).length;
+        const outcome = m.status || m.outcome;
+        return (outcome === 'Scheduled' || outcome === 'Rescheduled') && m.date >= todayStr;
+      }).length;
 
     const meetingsCancelled = opMetrics?.meetingsCancelled !== undefined && opMetrics.meetingsCancelled > 0
       ? opMetrics.meetingsCancelled
@@ -2054,11 +2166,11 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const updated = get().tasks.map((t) =>
       t.id === id
         ? {
-            ...t,
-            ...updates,
-            completedAt: updates.status === 'Done' ? Date.now() : updates.status ? undefined : t.completedAt,
-            updatedAt: Date.now(),
-          }
+          ...t,
+          ...updates,
+          completedAt: updates.status === 'Done' ? Date.now() : updates.status ? undefined : t.completedAt,
+          updatedAt: Date.now(),
+        }
         : t
     );
     set({ tasks: updated });
@@ -2130,7 +2242,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'saveMeeting', meeting: newMeeting, clientId: targetClientId }),
-      }).catch(() => {});
+      }).catch(() => { });
     }
 
     return newMeeting;
@@ -2166,13 +2278,13 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const updated = get().meetings.map((m) =>
       m.id === id
         ? {
-            ...m,
-            ...updates,
-            outcome: resolvedStatus,
-            status: resolvedStatus,
-            rescheduleHistory: updatedHistory,
-            updatedAt: Date.now(),
-          }
+          ...m,
+          ...updates,
+          outcome: resolvedStatus,
+          status: resolvedStatus,
+          rescheduleHistory: updatedHistory,
+          updatedAt: Date.now(),
+        }
         : m
     );
     set({ meetings: updated });
@@ -2185,7 +2297,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'saveMeeting', meeting: target, clientId: targetClientId }),
-        }).catch(() => {});
+        }).catch(() => { });
       }
     }
   },
@@ -2202,7 +2314,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'deleteMeeting', id, clientId: targetClientId }),
-      }).catch(() => {});
+      }).catch(() => { });
     }
   },
 
@@ -2320,12 +2432,12 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const updated = get().integrations.map((i) =>
       i.provider === provider
         ? {
-            ...i,
-            status,
-            config: config || i.config,
-            errorMessage,
-            lastSyncAt: status === 'Connected' ? Date.now() : i.lastSyncAt,
-          }
+          ...i,
+          status,
+          config: config || i.config,
+          errorMessage,
+          lastSyncAt: status === 'Connected' ? Date.now() : i.lastSyncAt,
+        }
         : i
     );
     set({ integrations: updated });
@@ -2631,7 +2743,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'saveActivity', activity: newActivity, clientId: targetClientId }),
-      }).catch(() => {});
+      }).catch(() => { });
     }
 
     return newActivity;
@@ -2651,7 +2763,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'saveActivity', activity: updatedActivity, clientId: targetClientId }),
-      }).catch(() => {});
+      }).catch(() => { });
     }
 
     return updatedActivity;
@@ -2669,7 +2781,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'deleteActivity', id, clientId: targetClientId }),
-      }).catch(() => {});
+      }).catch(() => { });
     }
   },
 
@@ -2892,20 +3004,20 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
         const positiveVal = updates.positiveReplies !== undefined
           ? Number(updates.positiveReplies)
           : updates.interestedProspects !== undefined
-          ? Number(updates.interestedProspects)
-          : r.positiveReplies;
+            ? Number(updates.interestedProspects)
+            : r.positiveReplies;
 
         const negativeVal = updates.negativeReplies !== undefined
           ? Number(updates.negativeReplies)
           : updates.notInterestedProspects !== undefined
-          ? Number(updates.notInterestedProspects)
-          : r.negativeReplies;
+            ? Number(updates.notInterestedProspects)
+            : r.negativeReplies;
 
         const interestedNotBookedVal = updates.interestedNotBooked !== undefined
           ? Number(updates.interestedNotBooked)
           : updates.interestedMeetingsNotBooked !== undefined
-          ? Number(updates.interestedMeetingsNotBooked)
-          : (r.interestedNotBooked || 0);
+            ? Number(updates.interestedMeetingsNotBooked)
+            : (r.interestedNotBooked || 0);
 
         targetRecord = {
           ...r,
@@ -3000,7 +3112,7 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const effectiveClientId = clientId || get().portalClientId;
     const now = new Date();
     const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    
+
     const y = new Date();
     y.setDate(y.getDate() - 1);
     const yesterdayStr = `${y.getFullYear()}-${String(y.getMonth() + 1).padStart(2, '0')}-${String(y.getDate()).padStart(2, '0')}`;
@@ -3152,8 +3264,8 @@ export const useRevRecoveryStore = create<RevRecoveryState>((set, get) => ({
     const dealClosingRate = totalClosedOrLost > 0
       ? Number(((summary.dealsClosedWon / totalClosedOrLost) * 100).toFixed(1))
       : (summary.dealsInProgress + summary.dealsClosedWon > 0
-          ? Number(((summary.dealsClosedWon / (summary.dealsInProgress + summary.dealsClosedWon)) * 100).toFixed(1))
-          : 0);
+        ? Number(((summary.dealsClosedWon / (summary.dealsInProgress + summary.dealsClosedWon)) * 100).toFixed(1))
+        : 0);
 
     return {
       ...summary,

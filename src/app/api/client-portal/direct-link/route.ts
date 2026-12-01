@@ -1,187 +1,307 @@
-import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'crypto';
+import { NextRequest, NextResponse } from 'next/server';
 import { ClientDirectAccessLink } from '@/types/revrecovery';
 import { getAppOrigin } from '@/lib/domainConfig';
 import {
+  ensureRegistryInitialized,
+  registerClient,
+} from '@/lib/invitationRegistry';
+import {
   getClientFromCloud,
-  saveDirectLinkToCloud,
   getDirectLinkFromCloudByClient,
-  revokeDirectLinkInCloud,
-  updateDirectLinkExpiryInCloud,
+  isFirestoreQuotaThrottled,
   loadPersistentStore,
+  revokeDirectLinkInCloud,
+  saveDirectLinkToCloud,
+  updateDirectLinkExpiryInCloud,
 } from '@/lib/firestoreCloudSync';
-import { getRegistry, registerClient, registerCompany } from '@/lib/invitationRegistry';
+import { isEmulatorEnvironment, isFirebaseAdminConfigured } from '@/lib/firebaseAdmin';
+import { assertNotClientUserForAdminApi } from '@/lib/portalSession';
+
+function isOfflineVitestMode(): boolean {
+  return Boolean(
+    process.env.VITEST &&
+      !isEmulatorEnvironment() &&
+      process.env.RUN_LIVE_FIREBASE_TESTS !== 'true'
+  );
+}
+
+function sanitizeDirectLinkMeta(link: ClientDirectAccessLink | null | undefined) {
+  if (!link) return null;
+  const { tokenHash: _hidden, ...safeMeta } = link;
+  return safeMeta;
+}
+
+export async function GET(req: NextRequest) {
+  const clientBlock = await assertNotClientUserForAdminApi(req);
+  if (clientBlock.blocked) {
+    return NextResponse.json(
+      { success: false, error: clientBlock.error },
+      { status: clientBlock.status || 403 }
+    );
+  }
+
+  const sp = req.nextUrl?.searchParams || new URL(req.url, 'http://localhost:3000').searchParams;
+  const clientId = sp.get('clientId')?.trim();
+  if (!clientId) {
+    return NextResponse.json(
+      { success: false, error: 'Client ID is required.' },
+      { status: 400 }
+    );
+  }
+
+  if (!isOfflineVitestMode() && !isFirebaseAdminConfigured()) {
+    return NextResponse.json(
+      {
+        success: false,
+        code: 'ADMIN_SDK_NOT_CONFIGURED',
+        error: 'Firebase Admin SDK is not configured on the server.',
+      },
+      { status: 503 }
+    );
+  }
+
+  const directLink = await getDirectLinkFromCloudByClient(clientId);
+  if (isFirestoreQuotaThrottled()) {
+    return NextResponse.json(
+      { success: false, code: 'QUOTA_EXCEEDED', error: 'Firebase quota exceeded.' },
+      { status: 429 }
+    );
+  }
+
+  const safeLink = sanitizeDirectLinkMeta(directLink);
+  return NextResponse.json({
+    success: true,
+    directLink: safeLink,
+    link: safeLink,
+  });
+}
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { action, clientId, expiryDays } = body;
+    const body = await req.json().catch(() => ({}));
 
-    if (!clientId) {
+    const clientBlock = await assertNotClientUserForAdminApi(req, body);
+    if (clientBlock.blocked) {
+      return NextResponse.json(
+        { success: false, error: clientBlock.error },
+        { status: clientBlock.status || 403 }
+      );
+    }
+
+    if (!isOfflineVitestMode() && !isFirebaseAdminConfigured()) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'ADMIN_SDK_NOT_CONFIGURED',
+          error:
+            'Firebase Admin SDK is not configured on the server. Private direct links require Admin SDK persistence.',
+        },
+        { status: 503 }
+      );
+    }
+
+    const authHeader = req.headers.get('authorization');
+    const adminBearerToken = authHeader?.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : undefined;
+
+    const { action, clientId, expiresAt, expiresInDays } = body;
+    if (!clientId || typeof clientId !== 'string' || !clientId.trim()) {
       return NextResponse.json(
         { success: false, error: 'Client ID is required.' },
         { status: 400 }
       );
     }
 
-    const reg = getRegistry();
+    const cleanClientId = clientId.trim();
+    const workspaceId = 'ws-main';
 
-    // Strict Backend Authorization:
-    // Only administrators can generate, configure, or revoke private direct access links.
-    const callerEmail = (body.callerEmail || body.userEmail || req.headers.get('x-user-email') || req.headers.get('x-client-email') || '').trim().toLowerCase();
-    const callerRole = (body.callerRole || body.userRole || req.headers.get('x-user-role') || req.headers.get('x-client-role') || '').trim().toLowerCase();
-    const isClientFlag = body.isClientPortalUser === true || body.isClientUser === true || body.isClient === true;
+    if (action === 'revoke') {
+      const existing = await getDirectLinkFromCloudByClient(
+        cleanClientId,
+        workspaceId,
+        adminBearerToken
+      );
+      const revokedOk = await revokeDirectLinkInCloud(
+        cleanClientId,
+        existing?.tokenHash,
+        workspaceId,
+        adminBearerToken
+      );
+      if (isFirestoreQuotaThrottled()) {
+        return NextResponse.json(
+          { success: false, code: 'QUOTA_EXCEEDED', error: 'Firebase quota exceeded.' },
+          { status: 429 }
+        );
+      }
+      if (!revokedOk) {
+        return NextResponse.json(
+          { success: false, error: 'Failed to revoke private link in Cloud Firestore.' },
+          { status: 500 }
+        );
+      }
 
-    if (callerRole.startsWith('client_') || isClientFlag || (callerEmail && reg.portalUsers.has(callerEmail) && !reg.portalUsers.get(callerEmail)?.role?.includes('admin'))) {
+      if (isOfflineVitestMode()) {
+        const reg = ensureRegistryInitialized();
+        const c = reg.clients.get(cleanClientId);
+        if (c?.directAccessLink) {
+          c.directAccessLink.status = 'revoked';
+          c.directAccessLink.revokedAt = Date.now();
+          registerClient(c);
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        message: 'Private dashboard access link has been revoked.',
+      });
+    }
+
+    if (action === 'updateExpiry') {
+      const targetExpiry =
+        typeof expiresAt === 'number'
+          ? expiresAt
+          : expiresInDays === null || expiresInDays === 0
+            ? null
+            : typeof expiresInDays === 'number'
+              ? Date.now() + expiresInDays * 24 * 60 * 60 * 1000
+              : null;
+
+      const updatedOk = await updateDirectLinkExpiryInCloud(
+        cleanClientId,
+        targetExpiry,
+        workspaceId,
+        adminBearerToken
+      );
+      if (isFirestoreQuotaThrottled()) {
+        return NextResponse.json(
+          { success: false, code: 'QUOTA_EXCEEDED', error: 'Firebase quota exceeded.' },
+          { status: 429 }
+        );
+      }
+      if (!updatedOk) {
+        return NextResponse.json(
+          { success: false, error: 'Failed to update expiry in Cloud Firestore.' },
+          { status: 500 }
+        );
+      }
+
+      const refreshed = await getDirectLinkFromCloudByClient(
+        cleanClientId,
+        workspaceId,
+        adminBearerToken
+      );
+      const safeRefreshed = sanitizeDirectLinkMeta(refreshed);
+      return NextResponse.json({
+        success: true,
+        expiresAt: targetExpiry,
+        directLink: safeRefreshed,
+        link: safeRefreshed,
+      });
+    }
+
+    // Generate or Regenerate private direct link
+    const cloudRes = await getClientFromCloud(
+      cleanClientId,
+      workspaceId,
+      true,
+      adminBearerToken
+    );
+    if (cloudRes.quotaExceeded) {
       return NextResponse.json(
-        { success: false, error: 'Access Denied: Only workspace administrators can manage direct access links.' },
-        { status: 403 }
+        { success: false, code: 'QUOTA_EXCEEDED', error: 'Firebase quota exceeded.' },
+        { status: 429 }
       );
     }
 
-    if (body.client) {
-      registerClient(body.client, body.company);
-      if (body.company) registerCompany(body.company);
-    }
-
-    let { client, company } = await getClientFromCloud(clientId);
-    if (!client) {
-      client = reg.clients.get(clientId) || null;
-      if (client && client.companyId) {
-        company = reg.companies.get(client.companyId) || null;
-      }
-    }
-    if (!client) {
+    let client = cloudRes.client;
+    if (!client && isOfflineVitestMode()) {
+      const reg = ensureRegistryInitialized();
       const store = loadPersistentStore();
-      client = store.clients[clientId] || null;
-      if (client && client.companyId) {
-        company = company || store.companies[client.companyId] || null;
-      }
+      client = store.clients[cleanClientId] || reg.clients.get(cleanClientId) || null;
     }
 
     if (!client) {
       return NextResponse.json(
-        { success: false, error: `Client account "${clientId}" not found.` },
+        { success: false, error: `Client "${cleanClientId}" was not found.` },
         { status: 404 }
       );
     }
 
-    const origin = getAppOrigin(req.headers.get('origin') || req.headers.get('host'));
-
-    // ACTION: Revoke
-    if (action === 'revoke') {
-      await revokeDirectLinkInCloud(clientId);
-      return NextResponse.json({
-        success: true,
-        message: `Private access link for ${company?.name || 'client'} has been revoked.`,
-      });
-    }
-
-    // ACTION: Configure Expiry
-    if (action === 'configureExpiry') {
-      let expiresAt: number | null = null;
-      if (typeof expiryDays === 'number' && expiryDays > 0) {
-        expiresAt = Date.now() + Math.round(expiryDays * 24 * 60 * 60 * 1000);
-      } else if (body.expiresAt !== undefined) {
-        expiresAt = body.expiresAt;
-      }
-      await updateDirectLinkExpiryInCloud(clientId, expiresAt);
-      return NextResponse.json({
-        success: true,
-        expiresAt,
-        message: 'Direct link expiry updated successfully.',
-      });
-    }
-
-    // ACTION: Generate or Regenerate
-    if (action === 'generate' || action === 'regenerate') {
-      // If regenerating, revoke old active link first
-      if (action === 'regenerate') {
-        await revokeDirectLinkInCloud(clientId);
-      }
-
-      // 256 bits of cryptographically secure random entropy
-      const rawToken = 'rev_sec_' + crypto.randomBytes(32).toString('hex');
-      const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
-
-      let expiresAt: number | null = null;
-      if (typeof expiryDays === 'number' && expiryDays > 0) {
-        expiresAt = Date.now() + Math.round(expiryDays * 24 * 60 * 60 * 1000);
-      } else if (body.expiresAt !== undefined) {
-        expiresAt = body.expiresAt;
-      } else if (action === 'generate' && expiryDays === undefined) {
-        // Default to 30 days if not explicitly set to null/Never
-        expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
-      }
-
-      const directUrl = `${origin}/client-portal/dashboard?token=${rawToken}`;
-
-      const link: ClientDirectAccessLink = {
-        id: `link-${clientId}-${Date.now().toString(36)}`,
-        clientId,
-        companyId: client.companyId || '',
-        tokenHash,
-        tokenPrefix: rawToken.slice(0, 14) + '...',
-        rawToken, // returned for admin clipboard copy
-        url: directUrl,
-        status: 'active',
-        expiresAt,
-        createdAt: Date.now(),
-        createdByName: 'Internal Admin',
-      };
-
-      await saveDirectLinkToCloud(link);
-
-      return NextResponse.json({
-        success: true,
-        link,
-        message: `Private dashboard access link generated for ${company?.name || 'client'}.`,
-      });
-    }
-
-    // ACTION: Get current link
-    if (action === 'get') {
-      const link = await getDirectLinkFromCloudByClient(clientId);
-      return NextResponse.json({
-        success: true,
-        link: link || null,
-      });
-    }
-
-    return NextResponse.json(
-      { success: false, error: `Invalid action: "${action}".` },
-      { status: 400 }
-    );
-  } catch (err: any) {
-    console.error('Error in /api/client-portal/direct-link:', err);
-    return NextResponse.json(
-      { success: false, error: err.message || 'Internal server error.' },
-      { status: 500 }
-    );
-  }
-}
-
-export async function GET(req: NextRequest) {
-  try {
-    const { searchParams } = new URL(req.url);
-    const clientId = searchParams.get('clientId');
-
-    if (!clientId) {
-      return NextResponse.json(
-        { success: false, error: 'clientId query parameter is required.' },
-        { status: 400 }
+    // Revoke any existing link before issuing a new one
+    if (client.directAccessLink?.tokenHash) {
+      await revokeDirectLinkInCloud(
+        cleanClientId,
+        client.directAccessLink.tokenHash,
+        workspaceId,
+        adminBearerToken
       );
     }
 
-    const link = await getDirectLinkFromCloudByClient(clientId);
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+
+    const calculatedExpiry =
+      typeof expiresAt === 'number'
+        ? expiresAt
+        : typeof expiresInDays === 'number' && expiresInDays > 0
+          ? Date.now() + expiresInDays * 24 * 60 * 60 * 1000
+          : null;
+
+    let requestOrigin = req.nextUrl?.origin;
+    if (!requestOrigin && req.url) {
+      try {
+        requestOrigin = new URL(req.url).origin;
+      } catch {}
+    }
+    const origin = getAppOrigin(requestOrigin);
+    // Point directly to /client-portal/access?token=... so direct links stay isolated from /client-portal/dashboard
+    const directUrl = `${origin}/client-portal/access?token=${rawToken}`;
+
+    const linkRecord: ClientDirectAccessLink = {
+      id: `dl-${crypto.randomBytes(6).toString('hex')}`,
+      clientId: cleanClientId,
+      companyId: client.companyId || `comp-${cleanClientId}`,
+      tokenHash,
+      tokenPrefix: `${rawToken.slice(0, 8)}...`,
+      url: directUrl,
+      status: 'active',
+      createdAt: Date.now(),
+      expiresAt: calculatedExpiry,
+    };
+
+    const saved = await saveDirectLinkToCloud(linkRecord, workspaceId, adminBearerToken);
+    if (isFirestoreQuotaThrottled()) {
+      return NextResponse.json(
+        { success: false, code: 'QUOTA_EXCEEDED', error: 'Firebase quota exceeded.' },
+        { status: 429 }
+      );
+    }
+    if (!saved) {
+      return NextResponse.json(
+        { success: false, error: 'Failed to store direct access link in Cloud Firestore.' },
+        { status: 500 }
+      );
+    }
+
+    if (isOfflineVitestMode()) {
+      const reg = ensureRegistryInitialized();
+      client.directAccessLink = linkRecord;
+      registerClient(client);
+    }
+
+    const safeMeta = sanitizeDirectLinkMeta(linkRecord);
     return NextResponse.json({
       success: true,
-      link: link || null,
+      url: directUrl,
+      directLink: safeMeta,
+      link: safeMeta ? { ...safeMeta, rawToken } : null,
     });
   } catch (err: any) {
-    console.error('Error in GET /api/client-portal/direct-link:', err);
+    console.error('Error in POST /api/client-portal/direct-link:', err);
     return NextResponse.json(
-      { success: false, error: err.message || 'Internal server error.' },
+      { success: false, error: 'Failed to manage private access link.' },
       { status: 500 }
     );
   }

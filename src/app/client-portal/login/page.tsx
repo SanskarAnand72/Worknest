@@ -20,22 +20,15 @@ function SimpleLoginForm() {
   const searchParams = useSearchParams();
 
   const {
-    init: initRevRecovery,
+    clearClientPortalSessionState,
     hydrateClientPortalSession,
   } = useRevRecoveryStore();
-
-  const { init: initWorkspace } = useWorkspaceStore();
 
   const [clientId, setClientId] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-
-  useEffect(() => {
-    initWorkspace();
-    initRevRecovery();
-  }, [initWorkspace, initRevRecovery]);
 
   // Pre-fill clientId from query param if provided (e.g. from copied login link or credentials)
   useEffect(() => {
@@ -67,9 +60,13 @@ function SimpleLoginForm() {
     setIsLoading(true);
 
     try {
+      // Purge any prior client session state & abort in-flight syncs before authenticating
+      clearClientPortalSessionState();
+
       const res = await fetch('/api/client-portal/auth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           clientId: cleanClientId,
           password,
@@ -78,34 +75,21 @@ function SimpleLoginForm() {
 
       const data = await res.json();
 
-      if (!res.ok || !data.success) {
+      if (!res.ok || !data.success || !data.clientId || !data.client) {
         throw new Error(data.error || 'Invalid Client ID or password.');
       }
 
-      // Store authenticated session locally
-      if (typeof window !== 'undefined') {
-        localStorage.setItem(
-          'revrecovery_portal_session',
-          JSON.stringify({
-            user: data.user,
-            clientId: data.clientId || data.user.clientId,
-            client: data.client,
-            company: data.company,
-            timestamp: Date.now(),
-          })
-        );
-      }
-
-      // Hydrate Zustand store
+      // Hydrate Zustand store cleanly in client-isolated mode (no localStorage session storage)
       hydrateClientPortalSession({
         user: data.user,
-        clientId: data.clientId || data.user.clientId,
+        clientId: data.clientId,
         client: data.client,
         company: data.company,
+        isolated: true,
       });
 
       // Redirect directly to client dashboard
-      router.push('/client-portal/dashboard');
+      router.replace('/client-portal/dashboard');
     } catch (err: unknown) {
       setErrorMessage(
         err instanceof Error
